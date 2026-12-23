@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "LLM-Failover",
+    "description": "Wechselt bei Upstream-Fehlern automatisch zwischen konfigurierten LLM-Anbietern und Modellen und ruft Modelllisten ab."
+  }
+}

@@ -1,0 +1,710 @@
+/**
+ * Multi-LLM and multi-model failover polling middleware, one-shot content
+ * refusal fallback, runtime status service, and automatic upstream model
+ * discovery for DeepSeek Harness.
+ *
+ * @module @deepseek-ai/dsh-llm-failover
+ */
+
+import { Service, type Context } from '@deepseek-ai/cordis'
+import type {} from '@deepseek-ai/cordis-plugin-loader'
+import type { RequestFinishAction, RequestFinishPayload } from '@deepseek-ai/dsh-agent'
+import type {} from '@deepseek-ai/dsh-agent'
+import type {} from '@deepseek-ai/dsh-credentials'
+import type {} from '@deepseek-ai/dsh-credentials/types'
+import type { GenerateOptions, LlmFailure, StreamChunk } from '@deepseek-ai/dsh-llm'
+import type {} from '@deepseek-ai/dsh-settings'
+import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
+import { Config, snapshotConfig } from './config.ts'
+import { extractHttpStatus, hasRefusalFallback, isContentRefusal, shouldFailover } from './matcher.ts'
+import { activePoolOf, FailoverPool, targetKeyOf, type AttemptCandidate } from './pool.ts'
+import { UpstreamModelPuller } from './upstream-puller.ts'
+import type {
+  AdoptUpstreamModelResult,
+  FailoverRuntimeStatus,
+  FailoverSettings,
+  ProviderUpstreamModelsSnapshot,
+  PulledUpstreamModel,
+  RefusalFallbackSettings,
+} from './types.ts'
+
+export {
+  Config,
+  DEFAULT_COOLDOWN_MS,
+  DEFAULT_MAX_TARGETS,
+  DEFAULT_MODEL_REFRESH_INTERVAL_MS,
+  DEFAULT_TRIGGER_CODES,
+  DEFAULT_TRIGGER_STATUSES,
+  MAX_COOLDOWN_MS,
+  MAX_TARGETS_LIMIT,
+  snapshotConfig,
+} from './config.ts'
+export type { FailoverTargetConfig, RefusalFallbackConfig } from './config.ts'
+export { extractHttpStatus, hasRefusalFallback, isContentRefusal, shouldFailover } from './matcher.ts'
+export { activePoolOf, effectiveCooldownMs, FailoverPool, MAX_RECENT_EVENTS, targetKeyOf } from './pool.ts'
+export type { AttemptCandidate } from './pool.ts'
+export { buildListingUrl, parseUpstreamModelsPayload, UpstreamModelPuller } from './upstream-puller.ts'
+export type { UpstreamPullerOptions } from './upstream-puller.ts'
+export type * from './types.ts'
+
+declare module '@deepseek-ai/cordis' {
+  interface Context {
+    /** Failover polling status, health reset, and upstream model discovery service. */
+    llmFailover: LlmFailoverService
+  }
+}
+
+/** Non-serializable hooks used to make timing and transport deterministic in tests. */
+export interface FailoverInternals {
+  /** Custom `fetch` used when pulling upstream `/models` endpoints. */
+  readonly fetch?: typeof globalThis.fetch
+  /** Clock callback in epoch milliseconds; defaults to `Date.now`. */
+  readonly now?: () => number
+  /** Disable initial background upstream pull on service startup (defaults to `true`). */
+  readonly autoPullOnStart?: boolean
+  /** Debounce interval in milliseconds for adapter/credential update pulls (defaults to 500). */
+  readonly pullDebounceMs?: number
+}
+
+interface PendingRefusalOverride {
+  readonly fromProvider: string
+  readonly fromModel: string
+  readonly failure: LlmFailure
+  readonly fallback: RefusalFallbackSettings
+  readonly rewindRoundRobin?: number
+}
+
+const DEFAULT_PULL_DEBOUNCE_MS = 500
+const MAX_RETRIED_REFUSAL_STEPS = 200
+
+/**
+ * Determine whether a chunk represents visible/structured output already committed
+ * downstream. Failover is only attempted before any output chunk leaves the middleware.
+ */
+function isOutputChunk(chunk: StreamChunk): boolean {
+  return chunk.type !== 'finish' && chunk.type !== 'usage'
+}
+
+/**
+ * Check whether two route descriptors target the same provider, model, and
+ * optional reasoning effort.
+ */
+function isSameRoute(
+  left: { readonly provider: string; readonly model: string; readonly reasoningEffort?: string },
+  right: { readonly provider: string; readonly model: string; readonly reasoningEffort?: string },
+): boolean {
+  return left.provider === right.provider
+    && left.model === right.model
+    && (left.reasoningEffort ?? '') === (right.reasoningEffort ?? '')
+}
+
+/**
+ * Strip provider-specific `replayState` when returning a `finish` chunk from a
+ * substituted route so subsequent turns back on the original model stay clean.
+ */
+function sanitizeSwitchedFinish(chunk: StreamChunk, switchedRoute: boolean): StreamChunk {
+  if (!switchedRoute || chunk.type !== 'finish' || chunk.replayState === undefined) {
+    return chunk
+  }
+  const { replayState: _dropped, ...withoutReplay } = chunk
+  return withoutReplay
+}
+
+/**
+ * Build a one-shot dispatch candidate for the configured refusal fallback model.
+ */
+function buildRefusalCandidate(fallback: RefusalFallbackSettings): AttemptCandidate {
+  return {
+    key: targetKeyOf(fallback.provider, fallback.model, fallback.reasoningEffort),
+    provider: fallback.provider,
+    model: fallback.model,
+    ...fallback.reasoningEffort === undefined ? {} : { reasoningEffort: fallback.reasoningEffort },
+    useNext: false,
+  }
+}
+
+/**
+ * Build a shallow rewritten request targeting a fallback or rotated candidate.
+ * Never mutates `options` because loop requests arrive deep-frozen.
+ * Strips inherited `reasoningEffort` when changing provider/model unless the
+ * candidate declares its own override, preventing `UNSUPPORTED_REASONING_EFFORT`.
+ */
+function rewriteRequestOptions(
+  options: GenerateOptions,
+  candidate: AttemptCandidate,
+): GenerateOptions {
+  const sameRoute = options.provider === candidate.provider && options.model === candidate.model
+  const base: GenerateOptions = {
+    ...options,
+    provider: candidate.provider,
+    model: candidate.model,
+  }
+  if (candidate.reasoningEffort !== undefined) {
+    return {
+      ...base,
+      reasoningEffort: candidate.reasoningEffort as NonNullable<GenerateOptions['reasoningEffort']>,
+    }
+  }
+  if (!sameRoute) {
+    const { reasoningEffort: _dropped, ...withoutEffort } = base
+    return withoutEffort
+  }
+  return base
+}
+
+/**
+ * Failover polling and upstream model discovery service (`ctx.llmFailover`).
+ * Intercepts `llm/stream` calls to rotate through configured LLM provider/model
+ * targets on matching upstream failures (for example HTTP 429, 500, and 403),
+ * and performs one-shot substitution when an upstream route refuses under
+ * content safety or moderation before returning to the original model.
+ */
+export class LlmFailoverService extends TypertRemoteService {
+  static inject = ['llm']
+  static Config = Config
+
+  private readonly pool = new FailoverPool()
+  private readonly puller: UpstreamModelPuller
+  private readonly now: () => number
+  private readonly autoPullOnStart: boolean
+  private readonly pullDebounceMs: number
+  private readonly internalDispatches = new WeakSet<GenerateOptions>()
+  private readonly pendingMidStreamRefusal = new WeakMap<AbortSignal, PendingRefusalOverride>()
+  private readonly midStreamRefusalRetriedSteps = new Set<string>()
+  private refusalFallbackCount = 0
+  private refreshTimer: ReturnType<typeof setInterval> | undefined
+  private debounceTimer: ReturnType<typeof setTimeout> | undefined
+  private currentRefreshIntervalMs = 0
+  private disposed = false
+
+  /**
+   * @param ctx - Host plugin context carrying `llm`.
+   * @param config - live volatile failover configuration.
+   * @param internals - optional non-serializable transport and clock hooks.
+   */
+  constructor(
+    ctx: Context,
+    private readonly config: Config,
+    internals: FailoverInternals = {},
+  ) {
+    super(ctx, 'llmFailover', { namespace: 'llmFailover' })
+    this.now = internals.now ?? Date.now
+    this.autoPullOnStart = internals.autoPullOnStart ?? true
+    this.pullDebounceMs = internals.pullDebounceMs ?? DEFAULT_PULL_DEBOUNCE_MS
+    this.puller = new UpstreamModelPuller(ctx, {
+      ...internals.fetch === undefined ? {} : { fetch: internals.fetch },
+      now: this.now,
+      onUpdate: () => { this.emitStatusUpdated() },
+    })
+  }
+
+  protected [Service.init](): void {
+    const ctx = this.ctx
+    ctx.inject(['settings'], (child) => {
+      child.effect(() => child.settings.configure({ auto: false }, ctx.fiber), 'llm-failover: settings policy')
+    })
+    ctx.inject(['agents'], (child) => {
+      const disposeRequestFinish = child.on(
+        'agent/request-finish',
+        (payload, next) => this.handleAgentRequestFinish(payload, next),
+      )
+      child.effect(() => () => { disposeRequestFinish() }, 'llm-failover: mid-stream refusal hook')
+    })
+
+    const disposeStream = ctx.on('llm/stream', (options, next) => this.handleStream(options, next))
+    const disposeAdapters = ctx.on('llm/adapters-updated', () => { this.scheduleDebouncedPull() })
+    const disposeCredentials = ctx.on('credentials/reference-updated', () => { this.scheduleDebouncedPull() })
+    const disposeVolatile = ctx.on('loader/volatile-update', () => { this.syncRefreshTimer() })
+
+    this.syncRefreshTimer()
+    if (this.autoPullOnStart && snapshotConfig(this.config).autoPullModels) {
+      this.triggerBackgroundPull(false)
+    }
+
+    ctx.effect(() => () => {
+      this.disposed = true
+      disposeStream()
+      disposeAdapters()
+      disposeCredentials()
+      disposeVolatile()
+      if (this.refreshTimer !== undefined) {
+        clearInterval(this.refreshTimer)
+        this.refreshTimer = undefined
+      }
+      if (this.debounceTimer !== undefined) {
+        clearTimeout(this.debounceTimer)
+        this.debounceTimer = undefined
+      }
+      this.puller.dispose()
+    }, 'llm-failover: lifecycle cleanup')
+  }
+
+  private emitStatusUpdated(): void {
+    if (this.disposed) return
+    try {
+      this.ctx.emit('llm-failover/status-updated')
+    } catch (_listenerError) {
+      // Status notifications are best-effort and must not disrupt streaming or pulling.
+    }
+  }
+
+  private syncRefreshTimer(): void {
+    if (this.disposed) return
+    const settings = snapshotConfig(this.config)
+    const desiredInterval = settings.autoPullModels && settings.modelRefreshIntervalMs > 0
+      ? settings.modelRefreshIntervalMs
+      : 0
+    if (desiredInterval === this.currentRefreshIntervalMs && (desiredInterval === 0 || this.refreshTimer !== undefined)) {
+      return
+    }
+    if (this.refreshTimer !== undefined) {
+      clearInterval(this.refreshTimer)
+      this.refreshTimer = undefined
+    }
+    this.currentRefreshIntervalMs = desiredInterval
+    if (desiredInterval > 0) {
+      this.refreshTimer = setInterval(() => {
+        this.triggerBackgroundPull(true)
+      }, desiredInterval)
+      this.refreshTimer.unref()
+    }
+  }
+
+  private scheduleDebouncedPull(): void {
+    if (this.disposed || !snapshotConfig(this.config).autoPullModels) return
+    if (this.debounceTimer !== undefined) clearTimeout(this.debounceTimer)
+    this.debounceTimer = setTimeout(() => {
+      this.debounceTimer = undefined
+      this.triggerBackgroundPull(true)
+    }, this.pullDebounceMs)
+    this.debounceTimer.unref()
+  }
+
+  private triggerBackgroundPull(force: boolean): void {
+    if (this.disposed) return
+    const settings = snapshotConfig(this.config)
+    const configuredProviders = settings.targets
+      .map(target => target.provider)
+      .filter(provider => provider.length > 0)
+    const providers = new Set<string>(configuredProviders)
+    if (settings.refusalFallback.provider.length > 0) {
+      providers.add(settings.refusalFallback.provider)
+    }
+    for (const info of this.ctx.llm.listProviders()) providers.add(info.id)
+    if (providers.size === 0) return
+    void this.puller.pullAll({ providers: [...providers], force }).catch((error: unknown) => {
+      this.ctx.logger.warn('llm-failover: background upstream model pull failed: %o', error)
+    })
+  }
+
+  private handleAgentRequestFinish(
+    payload: RequestFinishPayload,
+    next: () => Promise<RequestFinishAction>,
+  ): Promise<RequestFinishAction> {
+    if (payload.reason.kind !== 'error') return next()
+    const settings = snapshotConfig(this.config)
+    if (!settings.enabled || !hasRefusalFallback(settings)) return next()
+    if (!isContentRefusal(payload.reason.failure, settings, payload.signal)) return next()
+    if (isSameRoute(payload.config, settings.refusalFallback)) return next()
+
+    const stepKey = `${payload.agent.session.id}:${String(payload.turn)}:${String(payload.step)}`
+    if (this.midStreamRefusalRetriedSteps.has(stepKey)) return next()
+    if (this.midStreamRefusalRetriedSteps.size >= MAX_RETRIED_REFUSAL_STEPS) {
+      const oldest = this.midStreamRefusalRetriedSteps.values().next()
+      if (!oldest.done) this.midStreamRefusalRetriedSteps.delete(oldest.value)
+    }
+    this.midStreamRefusalRetriedSteps.add(stepKey)
+
+    this.pendingMidStreamRefusal.set(payload.signal, {
+      fromProvider: payload.config.provider,
+      fromModel: payload.config.model,
+      failure: payload.reason.failure,
+      fallback: settings.refusalFallback,
+    })
+    this.ctx.logger.warn(
+      'llm-failover: mid-stream refusal on %s/%s (%s); retrying step once via %s/%s',
+      payload.config.provider,
+      payload.config.model,
+      payload.reason.failure.code,
+      settings.refusalFallback.provider,
+      settings.refusalFallback.model,
+    )
+    return Promise.resolve({ kind: 'retry' })
+  }
+
+  private handleStream(
+    options: GenerateOptions,
+    next: () => AsyncIterable<StreamChunk>,
+  ): AsyncIterable<StreamChunk> {
+    if (this.internalDispatches.has(options)) {
+      return next()
+    }
+    const settings = snapshotConfig(this.config)
+    if (!settings.enabled || options.signal?.aborted === true) {
+      return next()
+    }
+    if (options.signal !== undefined) {
+      const override = this.pendingMidStreamRefusal.get(options.signal)
+      if (override !== undefined) {
+        this.pendingMidStreamRefusal.delete(options.signal)
+        return this.executeRefusalOverride(options, override)
+      }
+    }
+    const candidates = this.pool.buildAttemptPlan(options, settings, this.now())
+    if (candidates.length === 0) {
+      if (!hasRefusalFallback(settings)) return next()
+      const originalCandidate: AttemptCandidate = {
+        key: targetKeyOf(options.provider, options.model, options.reasoningEffort),
+        provider: options.provider,
+        model: options.model,
+        ...options.reasoningEffort === undefined ? {} : { reasoningEffort: options.reasoningEffort },
+        useNext: true,
+      }
+      return this.executeWithFailover(options, next, [originalCandidate], settings, 0)
+    }
+    const poolSize = settings.strategy === 'round-robin' ? candidates.length : activePoolOf(settings).length
+    return this.executeWithFailover(options, next, candidates, settings, poolSize)
+  }
+
+  private async * executeRefusalOverride(
+    options: GenerateOptions,
+    override: PendingRefusalOverride,
+  ): AsyncGenerator<StreamChunk> {
+    const candidate = buildRefusalCandidate(override.fallback)
+    const rewritten = rewriteRequestOptions(options, candidate)
+    this.internalDispatches.add(rewritten)
+    const stream = this.ctx.llm.stream(rewritten)
+    const iterator = stream[Symbol.asyncIterator]()
+    const switchedRoute = candidate.provider !== options.provider || candidate.model !== options.model
+    let completed = false
+    try {
+      while (true) {
+        const item = await iterator.next()
+        if (item.done) {
+          completed = true
+          break
+        }
+        const chunk = item.value
+        if (chunk.type === 'finish') {
+          completed = true
+          const timestamp = this.now()
+          const switchStatus = extractHttpStatus(override.failure)
+          if (chunk.reason.kind === 'error' || chunk.reason.kind === 'aborted') {
+            this.pool.recordSwitch({
+              timestamp,
+              fromProvider: override.fromProvider,
+              fromModel: override.fromModel,
+              toProvider: candidate.provider,
+              toModel: candidate.model,
+              ...switchStatus === undefined ? {} : { status: switchStatus },
+              code: override.failure.code,
+              message: override.failure.message,
+              succeeded: false,
+              trigger: 'refusal',
+            })
+          } else {
+            this.refusalFallbackCount += 1
+            this.pool.recordSuccess(candidate.key, timestamp)
+            if (override.rewindRoundRobin !== undefined && override.rewindRoundRobin > 0) {
+              this.pool.rewindCursor(override.rewindRoundRobin)
+            }
+            this.pool.recordSwitch({
+              timestamp,
+              fromProvider: override.fromProvider,
+              fromModel: override.fromModel,
+              toProvider: candidate.provider,
+              toModel: candidate.model,
+              ...switchStatus === undefined ? {} : { status: switchStatus },
+              code: override.failure.code,
+              message: override.failure.message,
+              succeeded: true,
+              trigger: 'refusal',
+            })
+          }
+          this.emitStatusUpdated()
+          yield sanitizeSwitchedFinish(chunk, switchedRoute)
+          return
+        }
+        yield chunk
+      }
+    } finally {
+      if (!completed) {
+        const close = iterator.return?.bind(iterator)
+        if (close !== undefined) await close()
+      }
+    }
+  }
+
+  private async * executeWithFailover(
+    options: GenerateOptions,
+    next: () => AsyncIterable<StreamChunk>,
+    candidates: readonly AttemptCandidate[],
+    settings: FailoverSettings,
+    poolSize: number,
+  ): AsyncGenerator<StreamChunk> {
+    let pendingSwitchFrom: {
+      readonly provider: string
+      readonly model: string
+      readonly failure: LlmFailure
+    } | undefined
+
+    for (let index = 0; index < candidates.length; index += 1) {
+      const candidate = candidates[index]
+      if (candidate === undefined) continue
+      const nextCandidate = candidates[index + 1]
+      const hasNext = nextCandidate !== undefined
+      const switchedRoute = candidate.provider !== options.provider || candidate.model !== options.model
+      let stream: AsyncIterable<StreamChunk>
+      if (candidate.useNext) {
+        stream = next()
+      } else {
+        const rewritten = rewriteRequestOptions(options, candidate)
+        this.internalDispatches.add(rewritten)
+        stream = this.ctx.llm.stream(rewritten)
+      }
+
+      const iterator = stream[Symbol.asyncIterator]()
+      let emittedOutput = false
+      let completed = false
+      let retryNextCandidate = false
+      try {
+        while (true) {
+          const item = await iterator.next()
+          if (item.done) {
+            completed = true
+            break
+          }
+          const chunk = item.value
+          if (chunk.type === 'finish') {
+            completed = true
+            const { reason } = chunk
+            if (reason.kind === 'error' || reason.kind === 'aborted') {
+              const matchedRefusal = reason.kind === 'error'
+                && hasRefusalFallback(settings)
+                && isContentRefusal(reason.failure, settings, options.signal)
+                && !isSameRoute(candidate, settings.refusalFallback)
+              if (matchedRefusal) {
+                if (!emittedOutput) {
+                  this.ctx.logger.warn(
+                    'llm-failover: %s/%s refused (%s); invoking one-shot fallback %s/%s',
+                    candidate.provider,
+                    candidate.model,
+                    reason.failure.code,
+                    settings.refusalFallback.provider,
+                    settings.refusalFallback.model,
+                  )
+                  const rewindRoundRobin = settings.strategy === 'round-robin' && index === 0 ? poolSize : 0
+                  yield* this.executeRefusalOverride(options, {
+                    fromProvider: candidate.provider,
+                    fromModel: candidate.model,
+                    failure: reason.failure,
+                    fallback: settings.refusalFallback,
+                    ...rewindRoundRobin > 0 ? { rewindRoundRobin } : {},
+                  })
+                  return
+                }
+                yield sanitizeSwitchedFinish(chunk, switchedRoute)
+                return
+              }
+
+              const failed = reason.kind === 'error' && shouldFailover(reason.failure, settings, options.signal)
+              if (failed) {
+                const timestamp = this.now()
+                this.pool.recordFailure(candidate.key, reason.failure, settings, timestamp)
+                if (pendingSwitchFrom !== undefined) {
+                  const switchStatus = extractHttpStatus(pendingSwitchFrom.failure)
+                  this.pool.recordSwitch({
+                    timestamp,
+                    fromProvider: pendingSwitchFrom.provider,
+                    fromModel: pendingSwitchFrom.model,
+                    toProvider: candidate.provider,
+                    toModel: candidate.model,
+                    ...switchStatus === undefined ? {} : { status: switchStatus },
+                    code: pendingSwitchFrom.failure.code,
+                    message: pendingSwitchFrom.failure.message,
+                    succeeded: false,
+                    trigger: 'failover',
+                  })
+                }
+                this.emitStatusUpdated()
+                if (!emittedOutput && hasNext) {
+                  this.ctx.logger.warn(
+                    'llm-failover: %s/%s failed (%s status=%s); switching to %s/%s',
+                    candidate.provider,
+                    candidate.model,
+                    reason.failure.code,
+                    String(extractHttpStatus(reason.failure) ?? 'n/a'),
+                    nextCandidate.provider,
+                    nextCandidate.model,
+                  )
+                  pendingSwitchFrom = {
+                    provider: candidate.provider,
+                    model: candidate.model,
+                    failure: reason.failure,
+                  }
+                  retryNextCandidate = true
+                  break
+                }
+              }
+              yield sanitizeSwitchedFinish(chunk, switchedRoute)
+              return
+            }
+
+            const timestamp = this.now()
+            this.pool.recordSuccess(candidate.key, timestamp)
+            if (pendingSwitchFrom !== undefined) {
+              const switchStatus = extractHttpStatus(pendingSwitchFrom.failure)
+              this.pool.recordSwitch({
+                timestamp,
+                fromProvider: pendingSwitchFrom.provider,
+                fromModel: pendingSwitchFrom.model,
+                toProvider: candidate.provider,
+                toModel: candidate.model,
+                ...switchStatus === undefined ? {} : { status: switchStatus },
+                code: pendingSwitchFrom.failure.code,
+                message: pendingSwitchFrom.failure.message,
+                succeeded: true,
+                trigger: 'failover',
+              })
+            }
+            this.emitStatusUpdated()
+            yield sanitizeSwitchedFinish(chunk, switchedRoute)
+            return
+          }
+
+          if (isOutputChunk(chunk)) emittedOutput = true
+          yield chunk
+        }
+      } finally {
+        if (!completed) {
+          const close = iterator.return?.bind(iterator)
+          if (close !== undefined) await close()
+        }
+      }
+
+      if (!retryNextCandidate) return
+    }
+  }
+
+  /**
+   * Read the live failover runtime status, target health, recent switches, and
+   * cached upstream model lists.
+   * @returns detached runtime status snapshot.
+   */
+  @Remote
+  getStatus(): FailoverRuntimeStatus {
+    const settings = snapshotConfig(this.config)
+    const now = this.now()
+    return {
+      enabled: settings.enabled,
+      strategy: settings.strategy,
+      maxTargets: settings.maxTargets,
+      activeCursor: this.pool.activeCursor,
+      refusalFallback: settings.refusalFallback,
+      refusalFallbackCount: this.refusalFallbackCount,
+      targets: this.pool.snapshotTargets(settings, now),
+      recentEvents: this.pool.snapshotEvents(),
+      upstreamCache: this.puller.getCache(),
+    }
+  }
+
+  /**
+   * Pull upstream models for one provider route and update the shared cache.
+   * @param provider - registered or configured provider route id.
+   * @param force - bypass cached upstream results when `true`.
+   * @returns updated provider model snapshot.
+   */
+  @Remote
+  pullUpstreamModels(provider: string, force?: boolean): Promise<ProviderUpstreamModelsSnapshot> {
+    return this.puller.pullProvider(provider, { force: force ?? true })
+  }
+
+  /**
+   * Pull upstream models for every registered provider and every provider
+   * referenced by configured failover targets or the refusal fallback target.
+   * @returns updated snapshot map keyed by provider id.
+   */
+  @Remote
+  pullAllUpstreamModels(): Promise<Record<string, ProviderUpstreamModelsSnapshot>> {
+    const settings = snapshotConfig(this.config)
+    const providers = new Set<string>(this.ctx.llm.listProviders().map(info => info.id))
+    for (const target of settings.targets) {
+      if (target.provider.length > 0) providers.add(target.provider)
+    }
+    if (settings.refusalFallback.provider.length > 0) {
+      providers.add(settings.refusalFallback.provider)
+    }
+    return this.puller.pullAll({ providers: [...providers], force: true })
+  }
+
+  /**
+   * Reset health and cooldown state for one target slot id, or all routes when omitted.
+   * @param targetId - optional configured slot id.
+   * @returns updated runtime status snapshot.
+   */
+  @Remote
+  resetHealth(targetId?: string): FailoverRuntimeStatus {
+    const settings = snapshotConfig(this.config)
+    this.pool.resetHealth(settings.targets, targetId)
+    this.emitStatusUpdated()
+    return this.getStatus()
+  }
+
+  /**
+   * Append a pulled upstream model to a provider's explicit `models` list in
+   * settings when one exists and does not already include `model.id`. This lets
+   * adapters such as `llm-pi-ai` route to newly discovered upstream models
+   * without manual duplication in Settings -> Models.
+   * @param provider - configurable provider route id.
+   * @param model - pulled upstream model metadata to adopt.
+   * @returns whether the provider settings list was modified.
+   */
+  @Remote
+  async adoptUpstreamModel(
+    provider: string,
+    model: PulledUpstreamModel,
+  ): Promise<AdoptUpstreamModelResult> {
+    const modelId = model.id.trim()
+    if (provider.trim().length === 0 || modelId.length === 0) return { adopted: false }
+    const settingsService = this.ctx.get('settings')
+    if (settingsService === undefined || !settingsService.writable) return { adopted: false }
+    const entry = this.ctx.llm.listConfigurableProviders().find(item => item.provider === provider)
+    if (entry === undefined) return { adopted: false }
+    const descriptor = settingsService.describe({ redactSecrets: true }).find(item => item.ns === entry.settingsNs)
+    if (descriptor === undefined) return { adopted: false }
+
+    let profile: unknown = descriptor.value
+    for (const segment of entry.settingsPath) {
+      if (typeof profile !== 'object' || profile === null || Array.isArray(profile)) return { adopted: false }
+      profile = Reflect.get(profile, segment)
+    }
+    if (typeof profile !== 'object' || profile === null || Array.isArray(profile)) return { adopted: false }
+    const existingModels: unknown = Reflect.get(profile, 'models')
+    if (!Array.isArray(existingModels)) return { adopted: false }
+
+    const alreadyPresent = existingModels.some(item =>
+      typeof item === 'object' && item !== null && Reflect.get(item, 'id') === modelId)
+    if (alreadyPresent) return { adopted: false }
+
+    const added: Record<string, unknown> = {
+      id: modelId,
+      name: model.name.trim().length > 0 ? model.name.trim() : modelId,
+      ...model.contextWindow === undefined ? {} : { contextWindow: model.contextWindow },
+      ...model.maxTokens === undefined ? {} : { maxTokens: model.maxTokens },
+    }
+    const existingList: readonly unknown[] = existingModels
+    await settingsService.mutate(
+      entry.settingsNs,
+      [{ op: 'set', path: [...entry.settingsPath, 'models'], value: [...existingList, added] }],
+      descriptor.revision,
+    )
+    return { adopted: true }
+  }
+}
+
+/** Plugin name used by Cordis Loader metadata. */
+export const name = 'llm-failover'
+/** Required Cordis services for {@link LlmFailoverService}. */
+export const inject = ['llm']
+
+export default LlmFailoverService

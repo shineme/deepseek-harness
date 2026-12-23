@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Conmutación por error LLM",
+    "description": "Rota automáticamente entre proveedores y modelos LLM configurados ante errores del servidor y obtiene los catálogos de modelos."
+  }
+}

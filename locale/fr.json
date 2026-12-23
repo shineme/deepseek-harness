@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Basculement LLM",
+    "description": "Bascule automatiquement entre les fournisseurs et modèles LLM configurés lors d'erreurs amont et récupère les listes de modèles."
+  }
+}

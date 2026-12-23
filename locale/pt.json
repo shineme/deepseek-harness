@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Failover de LLM",
+    "description": "Alterna automaticamente entre provedores e modelos LLM configurados em caso de erros e busca listas de modelos."
+  }
+}

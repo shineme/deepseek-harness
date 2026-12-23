@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "LLM failover",
+    "description": "Automatically rotate across configured LLM providers and models when upstream errors occur, and pull upstream model lists."
+  }
+}
