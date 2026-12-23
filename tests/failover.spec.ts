@@ -822,4 +822,147 @@ describe('LlmFailoverService', () => {
     })
     expect(afterPass.errorReasons.find(r => r.kind === 'other' && r.status === 400 && r.code === 'INVALID_REQUEST')?.count).toBe(1)
   })
+
+  it('triggers refusal fallback on Cursor 700 Request blocked / usage guidelines after pre-content block-start & empty delta', async () => {
+    const controls = makeConfig({
+      targets: [],
+      refusalFallback: {
+        enabled: true,
+        provider: 'backup',
+        model: 'deepseek-chat',
+        customKeywords: [],
+      },
+    })
+    const { ctx, failover } = await createHarness(controls)
+    const cursor = new RoutingAdapter()
+    const backup = new RoutingAdapter()
+    const cursorErrorMsg = "700: Cursor: Request blocked: We are unable to complete this request because it was blocked under the model provider's usage guidelines. Try a less sensitive prompt. (HTTP 400) (HTTP 400)"
+    const cursorUsageGuidelinesOnly = "700: Cursor: Request blocked: We are unable to complete this request because it was blocked under the model provider's usage guidelines. (HTTP 400)"
+
+    cursor.queue(
+      'auto',
+      async function* () {
+        // Pre-content chunks that should NOT block inline refusal fallback.
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        yield { type: 'text-delta', index: 0, text: '' }
+        yield { type: 'finish', reason: { kind: 'error', failure: { code: 'BAD_REQUEST', status: 400, message: cursorErrorMsg } } }
+      },
+      async function* () {
+        yield { type: 'finish', reason: { kind: 'error', failure: { code: 'BAD_REQUEST', status: 400, message: cursorUsageGuidelinesOnly } } }
+      },
+      okText('back on cursor'),
+    )
+    backup.queue('deepseek-chat', okText('recovered 1'), okText('recovered 2'))
+    ctx.llm.registerAdapter(['cursor'], cursor)
+    ctx.llm.registerAdapter(['backup'], backup)
+
+    const first = await collect(ctx.llm.stream(baseRequest('cursor', 'auto')))
+    expect(first.some(c => c.type === 'text-delta' && c.text === 'recovered 1')).toBe(true)
+    expect(first.filter(c => c.type === 'block-start')).toHaveLength(1)
+
+    const second = await collect(ctx.llm.stream(baseRequest('cursor', 'auto')))
+    expect(second.some(c => c.type === 'text-delta' && c.text === 'recovered 2')).toBe(true)
+
+    // Subsequent turn returns to original Cursor model.
+    const third = await collect(ctx.llm.stream(baseRequest('cursor', 'auto')))
+    expect(third.some(c => c.type === 'text-delta' && c.text === 'back on cursor')).toBe(true)
+    expect(failover.getStatus().refusalFallbackCount).toBe(2)
+  })
+
+  it('catches directly thrown refusal errors from downstream llm/stream middleware and switches to refusalFallback', async () => {
+    const controls = makeConfig({
+      targets: [],
+      refusalFallback: {
+        enabled: true,
+        provider: 'backup',
+        model: 'deepseek-chat',
+        customKeywords: [],
+      },
+    })
+    const { ctx, failover } = await createHarness(controls)
+    const backup = new RoutingAdapter()
+    backup.queue('deepseek-chat', okText('recovered from thrown error'))
+    ctx.llm.registerAdapter(['backup'], backup)
+
+    // Simulate a downstream middleware or adapter throwing directly instead of yielding finish(error).
+    ctx.on('llm/stream', (options, next) => {
+      if (options.provider === 'cursor') {
+        return (async function* () {
+          throw new Error("700: Cursor: Request blocked: We are unable to complete this request because it was blocked under the model provider's usage guidelines. (HTTP 400)")
+        })()
+      }
+      return next()
+    })
+
+    const chunks = await collect(ctx.llm.stream(baseRequest('cursor', 'auto')))
+    expect(chunks.some(c => c.type === 'text-delta' && c.text === 'recovered from thrown error')).toBe(true)
+    expect(failover.getStatus().refusalFallbackCount).toBe(1)
+  })
+
+  it('recovers mid-stream refusal by sessionId even when the retry uses a fresh AbortSignal', async () => {
+    const controls = makeConfig({
+      targets: [],
+      refusalFallback: {
+        enabled: true,
+        provider: 'backup',
+        model: 'deepseek-chat',
+        customKeywords: [],
+      },
+    })
+    const ctx = new Context()
+    activeContexts.push(ctx)
+    await ctx.plugin(LlmRuntime)
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.plugin(AgentRegistry)
+    class TestFailover extends LlmFailoverService {
+      constructor(inner: Context) {
+        super(inner, controls.config, { autoPullOnStart: false })
+      }
+    }
+    await ctx.plugin(TestFailover)
+    await new Promise((resolve) => { setTimeout(resolve, 0) })
+
+    const cursor = new RoutingAdapter()
+    const backup = new RoutingAdapter()
+    const refusalMsg = "700: Cursor: Request blocked: We are unable to complete this request because it was blocked under the model provider's usage guidelines. Try a less sensitive prompt. (HTTP 400)"
+    cursor.queue(
+      'auto',
+      async function* () {
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        yield { type: 'text-delta', index: 0, text: 'partial output' }
+        yield { type: 'finish', reason: { kind: 'error', failure: { code: 'BAD_REQUEST', status: 400, message: refusalMsg } } }
+      },
+    )
+    backup.queue('deepseek-chat', okText('recovered via sessionId'))
+    ctx.llm.registerAdapter(['cursor'], cursor)
+    ctx.llm.registerAdapter(['backup'], backup)
+
+    const sessionId = 'sess-cursor-refusal' as unknown as GenerateOptions['sessionId']
+    const sig1 = new AbortController().signal
+    const first = await collect(ctx.llm.stream({ ...baseRequest('cursor', 'auto'), sessionId, signal: sig1 }))
+    expect(first.at(-1)).toMatchObject({ type: 'finish', reason: { kind: 'error' } })
+
+    const action = await ctx.waterfall('agent/request-error', {
+      agent: {
+        session: { id: 'sess-cursor-refusal' },
+        model: { current: () => ({ provider: 'cursor', model: 'auto' }) },
+      },
+      turn: 1,
+      step: 1,
+      provider: 'cursor',
+      failure: { code: 'BAD_REQUEST', status: 400, message: refusalMsg },
+      retryPolicy: undefined,
+      signal: sig1,
+    }, () => Promise.resolve(undefined))
+    expect(action).toEqual({ kind: 'retry' })
+
+    // Retry arrives with a brand new AbortSignal on the same sessionId.
+    const sig2 = new AbortController().signal
+    const retried = await collect(ctx.llm.stream({ ...baseRequest('cursor', 'auto'), sessionId, signal: sig2 }))
+    expect(retried.some(c => c.type === 'text-delta' && c.text === 'recovered via sessionId')).toBe(true)
+    expect(ctx.llmFailover.getStatus().refusalFallbackCount).toBe(1)
+  })
 })
+

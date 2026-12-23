@@ -111,13 +111,76 @@ interface PendingRefusalOverride {
 
 const DEFAULT_PULL_DEBOUNCE_MS = 500
 const MAX_RETRIED_REFUSAL_STEPS = 200
+const SESSION_REFUSAL_TTL_MS = 30_000
 
 /**
- * Determine whether a chunk represents visible/structured output already committed
- * downstream. Failover is only attempted before any output chunk leaves the middleware.
+ * Determine whether a chunk carries non-empty visible/tool output that cannot
+ * be silently discarded before inline failover or refusal substitution.
+ * Leading `block-start`, `usage`, and empty text/reasoning deltas are buffered
+ * until a real visible chunk arrives.
  */
-function isOutputChunk(chunk: StreamChunk): boolean {
-  return chunk.type !== 'finish' && chunk.type !== 'usage'
+function hasVisibleOutput(chunk: StreamChunk): boolean {
+  switch (chunk.type) {
+    case 'finish':
+    case 'usage':
+    case 'block-start':
+      return false
+    case 'text-delta':
+    case 'reasoning-delta':
+      return chunk.text.length > 0
+    case 'tool-call-delta':
+      return true
+    case 'block-end': {
+      const block = chunk.block
+      if (block.type === 'text') return block.text.length > 0
+      if (block.type === 'reasoning') return block.text.length > 0
+      return true
+    }
+    default:
+      return true
+  }
+}
+
+/**
+ * Extract structured failure facts from an exception thrown directly by an
+ * adapter or downstream `llm/stream` listener.
+ */
+function normalizeThrownFailure(error: unknown): LlmFailure {
+  if (typeof error === 'object' && error !== null) {
+    const embedded = Reflect.get(error, 'failure')
+    if (
+      typeof embedded === 'object'
+      && embedded !== null
+      && typeof Reflect.get(embedded, 'code') === 'string'
+      && typeof Reflect.get(embedded, 'message') === 'string'
+    ) {
+      return embedded as LlmFailure
+    }
+    const rawMessage = Reflect.get(error, 'message')
+    const rawCode = Reflect.get(error, 'code')
+    const rawStatus = Reflect.get(error, 'status')
+    const message = typeof rawMessage === 'string' && rawMessage.length > 0
+      ? rawMessage
+      : String(error)
+    const code = typeof rawCode === 'string' && rawCode.length > 0
+      ? rawCode
+      : 'UNKNOWN'
+    const status = typeof rawStatus === 'number' && Number.isInteger(rawStatus) && rawStatus >= 100 && rawStatus <= 599
+      ? rawStatus
+      : extractHttpStatus({ code, message })
+    return {
+      code,
+      message,
+      ...status === undefined ? {} : { status },
+    }
+  }
+  const message = typeof error === 'string' && error.length > 0 ? error : String(error)
+  const status = extractHttpStatus({ code: 'UNKNOWN', message })
+  return {
+    code: 'UNKNOWN',
+    message,
+    ...status === undefined ? {} : { status },
+  }
 }
 
 /**
@@ -206,6 +269,7 @@ export class LlmFailoverService extends TypertRemoteService {
   private readonly pullDebounceMs: number
   private readonly internalDispatches = new WeakSet<GenerateOptions>()
   private readonly pendingMidStreamRefusal = new WeakMap<AbortSignal, PendingRefusalOverride>()
+  private readonly pendingMidStreamRefusalBySession = new Map<string, { readonly override: PendingRefusalOverride; readonly expiresAt: number }>()
   private readonly lastStreamRouteBySignal = new WeakMap<AbortSignal, StreamRoute>()
   private readonly midStreamRefusalRetriedSteps = new Set<string>()
   private refreshTimer: ReturnType<typeof setInterval> | undefined
@@ -365,12 +429,19 @@ export class LlmFailoverService extends TypertRemoteService {
     }
     this.midStreamRefusalRetriedSteps.add(stepKey)
 
-    this.pendingMidStreamRefusal.set(params.signal, {
+    const override: PendingRefusalOverride = {
       fromProvider: params.route.provider,
       fromModel: params.route.model,
       failure: params.failure,
       fallback: settings.refusalFallback,
-    })
+    }
+    this.pendingMidStreamRefusal.set(params.signal, override)
+    if (params.sessionId.length > 0) {
+      this.pendingMidStreamRefusalBySession.set(params.sessionId, {
+        override,
+        expiresAt: this.now() + SESSION_REFUSAL_TTL_MS,
+      })
+    }
     this.ctx.logger.warn(
       'llm-failover: mid-stream refusal on %s/%s (%s); retrying step once via %s/%s',
       params.route.provider,
@@ -427,6 +498,28 @@ export class LlmFailoverService extends TypertRemoteService {
     }, next)
   }
 
+  private consumePendingMidStreamRefusal(options: GenerateOptions): PendingRefusalOverride | undefined {
+    const sessionKey = options.sessionId === undefined ? '' : String(options.sessionId)
+    if (options.signal !== undefined) {
+      const bySignal = this.pendingMidStreamRefusal.get(options.signal)
+      if (bySignal !== undefined) {
+        this.pendingMidStreamRefusal.delete(options.signal)
+        if (sessionKey.length > 0) this.pendingMidStreamRefusalBySession.delete(sessionKey)
+        return bySignal
+      }
+    }
+    if (sessionKey.length > 0) {
+      const bySession = this.pendingMidStreamRefusalBySession.get(sessionKey)
+      if (bySession !== undefined) {
+        this.pendingMidStreamRefusalBySession.delete(sessionKey)
+        if (this.now() <= bySession.expiresAt) {
+          return bySession.override
+        }
+      }
+    }
+    return undefined
+  }
+
   private handleStream(
     options: GenerateOptions,
     next: () => AsyncIterable<StreamChunk>,
@@ -438,12 +531,11 @@ export class LlmFailoverService extends TypertRemoteService {
     if (!settings.enabled || options.signal?.aborted === true) {
       return next()
     }
+    const override = this.consumePendingMidStreamRefusal(options)
+    if (override !== undefined) {
+      return this.executeRefusalOverride(options, override)
+    }
     if (options.signal !== undefined) {
-      const override = this.pendingMidStreamRefusal.get(options.signal)
-      if (override !== undefined) {
-        this.pendingMidStreamRefusal.delete(options.signal)
-        return this.executeRefusalOverride(options, override)
-      }
       this.lastStreamRouteBySignal.set(options.signal, {
         provider: options.provider,
         model: options.model,
@@ -658,24 +750,30 @@ export class LlmFailoverService extends TypertRemoteService {
         index === 0 ? 'primary' : 'failover',
         this.now(),
       )
-      let stream: AsyncIterable<StreamChunk>
-      if (candidate.useNext) {
-        stream = next()
-      } else {
-        const rewritten = rewriteRequestOptions(options, candidate)
-        this.internalDispatches.add(rewritten)
-        stream = this.ctx.llm.stream(rewritten)
-      }
-
-      const iterator = stream[Symbol.asyncIterator]()
+      let iterator: AsyncIterator<StreamChunk> | undefined
       let emittedOutput = false
       let completed = false
       let retryNextCandidate = false
+      const bufferedChunks: StreamChunk[] = []
+      let terminalFailure: { readonly failure: LlmFailure; readonly chunk?: StreamChunk; readonly thrown?: unknown } | undefined
+
       try {
+        let stream: AsyncIterable<StreamChunk>
+        if (candidate.useNext) {
+          stream = next()
+        } else {
+          const rewritten = rewriteRequestOptions(options, candidate)
+          this.internalDispatches.add(rewritten)
+          stream = this.ctx.llm.stream(rewritten)
+        }
+        iterator = stream[Symbol.asyncIterator]()
+
         while (true) {
           const item = await iterator.next()
           if (item.done) {
             completed = true
+            for (const buffered of bufferedChunks) yield buffered
+            bufferedChunks.length = 0
             break
           }
           const chunk = item.value
@@ -683,109 +781,17 @@ export class LlmFailoverService extends TypertRemoteService {
             completed = true
             const { reason } = chunk
             if (reason.kind === 'error' || reason.kind === 'aborted') {
-              const matchedRefusal = reason.kind === 'error'
-                && hasRefusalFallback(settings)
-                && isContentRefusal(reason.failure, settings, options.signal)
-                && !isSameRoute(candidate, settings.refusalFallback)
-              if (matchedRefusal) {
-                const timestamp = this.now()
-                const status = extractHttpStatus(reason.failure)
-                this.stats.recordModelCallOutcome(candidate.provider, candidate.model, 'refusal')
-                this.stats.recordUpstreamError({
-                  kind: 'refusal',
-                  ...status === undefined ? {} : { status },
-                  code: reason.failure.code,
-                  message: reason.failure.message,
-                  provider: candidate.provider,
-                  model: candidate.model,
-                  now: timestamp,
-                })
-                if (pendingSwitchFrom !== undefined) {
-                  this.stats.recordFailoverSwitchOutcome(false)
-                }
-                if (!emittedOutput) {
-                  this.ctx.logger.warn(
-                    'llm-failover: %s/%s refused (%s); invoking one-shot fallback %s/%s',
-                    candidate.provider,
-                    candidate.model,
-                    reason.failure.code,
-                    settings.refusalFallback.provider,
-                    settings.refusalFallback.model,
-                  )
-                  const rewindRoundRobin = settings.strategy === 'round-robin' && index === 0 ? poolSize : 0
-                  yield* this.executeRefusalOverride(options, {
-                    fromProvider: candidate.provider,
-                    fromModel: candidate.model,
-                    failure: reason.failure,
-                    fallback: settings.refusalFallback,
-                    ...rewindRoundRobin > 0 ? { rewindRoundRobin } : {},
-                  })
-                  return
-                }
-                this.emitStatusUpdated()
-                yield sanitizeSwitchedFinish(chunk, switchedRoute)
-                return
-              }
-
-              const failed = reason.kind === 'error' && shouldFailover(reason.failure, settings, options.signal)
-              const timestamp = this.now()
               if (reason.kind === 'error') {
-                const status = extractHttpStatus(reason.failure)
-                this.stats.recordModelCallOutcome(candidate.provider, candidate.model, 'error')
-                this.stats.recordUpstreamError({
-                  kind: failed ? 'failover' : 'other',
-                  ...status === undefined ? {} : { status },
-                  code: reason.failure.code,
-                  message: reason.failure.message,
-                  provider: candidate.provider,
-                  model: candidate.model,
-                  now: timestamp,
-                })
-              } else {
-                this.stats.recordModelCallOutcome(candidate.provider, candidate.model, 'aborted')
+                terminalFailure = { failure: reason.failure, chunk }
+                break
               }
+              this.stats.recordModelCallOutcome(candidate.provider, candidate.model, 'aborted')
               if (pendingSwitchFrom !== undefined) {
                 this.stats.recordFailoverSwitchOutcome(false)
               }
-              if (failed) {
-                this.pool.recordFailure(candidate.key, reason.failure, settings, timestamp)
-                if (pendingSwitchFrom !== undefined) {
-                  const switchStatus = extractHttpStatus(pendingSwitchFrom.failure)
-                  this.pool.recordSwitch({
-                    timestamp,
-                    fromProvider: pendingSwitchFrom.provider,
-                    fromModel: pendingSwitchFrom.model,
-                    toProvider: candidate.provider,
-                    toModel: candidate.model,
-                    ...switchStatus === undefined ? {} : { status: switchStatus },
-                    code: pendingSwitchFrom.failure.code,
-                    message: pendingSwitchFrom.failure.message,
-                    succeeded: false,
-                    trigger: 'failover',
-                  })
-                }
-                this.emitStatusUpdated()
-                if (!emittedOutput && hasNext) {
-                  this.ctx.logger.warn(
-                    'llm-failover: %s/%s failed (%s status=%s); switching to %s/%s',
-                    candidate.provider,
-                    candidate.model,
-                    reason.failure.code,
-                    String(extractHttpStatus(reason.failure) ?? 'n/a'),
-                    nextCandidate.provider,
-                    nextCandidate.model,
-                  )
-                  pendingSwitchFrom = {
-                    provider: candidate.provider,
-                    model: candidate.model,
-                    failure: reason.failure,
-                  }
-                  retryNextCandidate = true
-                  break
-                }
-              } else {
-                this.emitStatusUpdated()
-              }
+              this.emitStatusUpdated()
+              for (const buffered of bufferedChunks) yield buffered
+              bufferedChunks.length = 0
               yield sanitizeSwitchedFinish(chunk, switchedRoute)
               return
             }
@@ -810,21 +816,157 @@ export class LlmFailoverService extends TypertRemoteService {
               })
             }
             this.emitStatusUpdated()
+            for (const buffered of bufferedChunks) yield buffered
+            bufferedChunks.length = 0
             yield sanitizeSwitchedFinish(chunk, switchedRoute)
             return
           }
 
-          if (isOutputChunk(chunk)) emittedOutput = true
+          if (!emittedOutput) {
+            if (!hasVisibleOutput(chunk)) {
+              bufferedChunks.push(chunk)
+              continue
+            }
+            emittedOutput = true
+            for (const buffered of bufferedChunks) yield buffered
+            bufferedChunks.length = 0
+          }
           yield chunk
         }
+      } catch (error: unknown) {
+        completed = true
+        if (options.signal?.aborted === true) {
+          this.stats.recordModelCallOutcome(candidate.provider, candidate.model, 'aborted')
+          if (pendingSwitchFrom !== undefined) {
+            this.stats.recordFailoverSwitchOutcome(false)
+          }
+          throw error
+        }
+        terminalFailure = { failure: normalizeThrownFailure(error), thrown: error }
       } finally {
         if (!completed) {
           this.stats.recordModelCallOutcome(candidate.provider, candidate.model, 'aborted')
           if (pendingSwitchFrom !== undefined) {
             this.stats.recordFailoverSwitchOutcome(false)
           }
-          const close = iterator.return?.bind(iterator)
+          const close = iterator?.return?.bind(iterator)
           if (close !== undefined) await close()
+        }
+      }
+
+      if (terminalFailure !== undefined) {
+        const { failure, chunk, thrown } = terminalFailure
+        const matchedRefusal = hasRefusalFallback(settings)
+          && isContentRefusal(failure, settings, options.signal)
+          && !isSameRoute(candidate, settings.refusalFallback)
+        if (matchedRefusal) {
+          const timestamp = this.now()
+          const status = extractHttpStatus(failure)
+          this.stats.recordModelCallOutcome(candidate.provider, candidate.model, 'refusal')
+          this.stats.recordUpstreamError({
+            kind: 'refusal',
+            ...status === undefined ? {} : { status },
+            code: failure.code,
+            message: failure.message,
+            provider: candidate.provider,
+            model: candidate.model,
+            now: timestamp,
+          })
+          if (pendingSwitchFrom !== undefined) {
+            this.stats.recordFailoverSwitchOutcome(false)
+          }
+          if (!emittedOutput) {
+            bufferedChunks.length = 0
+            this.ctx.logger.warn(
+              'llm-failover: %s/%s refused (%s); invoking one-shot fallback %s/%s',
+              candidate.provider,
+              candidate.model,
+              failure.code,
+              settings.refusalFallback.provider,
+              settings.refusalFallback.model,
+            )
+            const rewindRoundRobin = settings.strategy === 'round-robin' && index === 0 ? poolSize : 0
+            yield* this.executeRefusalOverride(options, {
+              fromProvider: candidate.provider,
+              fromModel: candidate.model,
+              failure,
+              fallback: settings.refusalFallback,
+              ...rewindRoundRobin > 0 ? { rewindRoundRobin } : {},
+            })
+            return
+          }
+          this.emitStatusUpdated()
+          if (chunk !== undefined) {
+            yield sanitizeSwitchedFinish(chunk, switchedRoute)
+            return
+          }
+          throw thrown
+        }
+
+        const failed = shouldFailover(failure, settings, options.signal)
+        const timestamp = this.now()
+        const status = extractHttpStatus(failure)
+        this.stats.recordModelCallOutcome(candidate.provider, candidate.model, 'error')
+        this.stats.recordUpstreamError({
+          kind: failed ? 'failover' : 'other',
+          ...status === undefined ? {} : { status },
+          code: failure.code,
+          message: failure.message,
+          provider: candidate.provider,
+          model: candidate.model,
+          now: timestamp,
+        })
+        if (pendingSwitchFrom !== undefined) {
+          this.stats.recordFailoverSwitchOutcome(false)
+        }
+        if (failed) {
+          this.pool.recordFailure(candidate.key, failure, settings, timestamp)
+          if (pendingSwitchFrom !== undefined) {
+            const switchStatus = extractHttpStatus(pendingSwitchFrom.failure)
+            this.pool.recordSwitch({
+              timestamp,
+              fromProvider: pendingSwitchFrom.provider,
+              fromModel: pendingSwitchFrom.model,
+              toProvider: candidate.provider,
+              toModel: candidate.model,
+              ...switchStatus === undefined ? {} : { status: switchStatus },
+              code: pendingSwitchFrom.failure.code,
+              message: pendingSwitchFrom.failure.message,
+              succeeded: false,
+              trigger: 'failover',
+            })
+          }
+          this.emitStatusUpdated()
+          if (!emittedOutput && hasNext) {
+            bufferedChunks.length = 0
+            this.ctx.logger.warn(
+              'llm-failover: %s/%s failed (%s status=%s); switching to %s/%s',
+              candidate.provider,
+              candidate.model,
+              failure.code,
+              String(extractHttpStatus(failure) ?? 'n/a'),
+              nextCandidate.provider,
+              nextCandidate.model,
+            )
+            pendingSwitchFrom = {
+              provider: candidate.provider,
+              model: candidate.model,
+              failure,
+            }
+            retryNextCandidate = true
+          }
+        } else {
+          this.emitStatusUpdated()
+        }
+
+        if (!retryNextCandidate) {
+          for (const buffered of bufferedChunks) yield buffered
+          bufferedChunks.length = 0
+          if (chunk !== undefined) {
+            yield sanitizeSwitchedFinish(chunk, switchedRoute)
+            return
+          }
+          throw thrown
         }
       }
 

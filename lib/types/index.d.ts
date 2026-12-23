@@ -157,6 +157,7 @@ export declare class LlmFailoverService extends TypertRemoteService {
     private readonly pullDebounceMs;
     private readonly internalDispatches;
     private readonly pendingMidStreamRefusal;
+    private readonly pendingMidStreamRefusalBySession;
     private readonly lastStreamRouteBySignal;
     private readonly midStreamRefusalRetriedSteps;
     private refreshTimer;
@@ -177,6 +178,7 @@ export declare class LlmFailoverService extends TypertRemoteService {
     private handleMidStreamRefusalFailure;
     private handleAgentRequestFinish;
     private handleLegacyAgentRequestError;
+    private consumePendingMidStreamRefusal;
     private handleStream;
     private observePassthroughStream;
     private executeRefusalOverride;

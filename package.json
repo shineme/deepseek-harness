@@ -1,6 +1,6 @@
 {
   "name": "dsh-llm-failover",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "DeepSeek Harness plugin: multi-LLM/multi-model failover polling, content refusal fallback, usage statistics dashboard, and automatic upstream model discovery",
   "license": "MIT",
   "type": "module",
