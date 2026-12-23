@@ -20,6 +20,12 @@ import {
   LlmFailoverPluginItem,
   LlmFailoverSettingsSection,
 } from './LlmFailoverPanel.tsx'
+import {
+  FailoverStatsPanelIcon,
+  LlmFailoverStatsPage,
+  LlmFailoverStatsView,
+  STATS_PANEL_ID,
+} from './LlmFailoverStatsPanel.tsx'
 import { de, en, es, fr, ja, pt, ru, zh, type LlmFailoverLocaleKey } from './locales.ts'
 
 export { LLM_FAILOVER_NS, LlmFailoverPanelController, PRESET_TRIGGER_CODES, PRESET_TRIGGER_STATUSES } from './controller.ts'
@@ -37,6 +43,8 @@ export type {
   LlmFailoverPluginItemProps,
   LlmFailoverSettingsSectionProps,
 } from './LlmFailoverPanel.tsx'
+export { FailoverStatsPanelIcon, LlmFailoverStatsPage, LlmFailoverStatsView, STATS_PANEL_ID }
+export type { LlmFailoverStatsPageProps } from './LlmFailoverStatsPanel.tsx'
 export type { LlmFailoverLocaleKey } from './locales.ts'
 
 declare module '@deepseek-ai/dsh-client-ui-slots/client' {
@@ -61,7 +69,7 @@ const STATUS_POLL_INTERVAL_MS = 10_000
 
 /**
  * Mount the `llmFailover` Remote namespace and register the Settings / Plugins
- * configuration panel while the Host serves `llm-failover`.
+ * configuration panel plus the sidebar statistics panel while the Host serves `llm-failover`.
  * @param ctx - browser Cordis plugin context.
  * @returns disposer that unmounts the UI before withdrawing the Remote contribution.
  */
@@ -120,10 +128,25 @@ export async function apply(ctx: ClientContext): Promise<() => Promise<void>> {
             locale: NS,
             inject: () => controller.inject(),
           }, LlmFailoverPluginItem))
+          const disposeStatsMain = child.slots.inject('main', () => child.slots.register({
+            name: 'main',
+            key: STATS_PANEL_ID,
+            locale: NS,
+            inject: () => controller.inject(),
+          }, LlmFailoverStatsPage))
+          const disposeStatsNav = child.slots.inject('sidebar.panellist', () => child.slots.register({
+            name: 'sidebar.panellist',
+            id: STATS_PANEL_ID,
+            order: 40,
+            label: () => t('statsNav'),
+            locale: NS,
+          }, FailoverStatsPanelIcon))
           return () => {
             disposeSettings()
             disposePlugin()
             disposeBundleConfig()
+            disposeStatsMain()
+            disposeStatsNav()
           }
         }),
         'dsh-llm-failover: slots',

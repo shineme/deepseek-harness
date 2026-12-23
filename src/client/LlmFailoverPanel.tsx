@@ -24,6 +24,7 @@ import {
   type ProviderChoice,
   type RefusalFallbackDraft,
 } from './controller.ts'
+import { LlmFailoverStatsView } from './LlmFailoverStatsPanel.tsx'
 import { formLabels, type LlmFailoverLocaleKey } from './locales.ts'
 import css from './LlmFailoverPanel.module.css'
 
@@ -624,6 +625,7 @@ export function LlmFailoverPanel(props: LlmFailoverPanelProps) {
   } = props
   const state = props.useFailoverPanel(snapshot => snapshot)
   const { draft, providers, catalogGroups, runtime } = state
+  const [activeTab, setActiveTab] = useState<'config' | 'stats'>('config')
   const [customStatus, setCustomStatus] = useState('')
   const [customProviders, setCustomProviders] = useState<Readonly<Record<string, boolean>>>({})
 
@@ -632,12 +634,22 @@ export function LlmFailoverPanel(props: LlmFailoverPanelProps) {
   const parsedMax = Number.parseInt(draft.maxTargetsText, 10)
   const maxTargets = Number.isInteger(parsedMax) && parsedMax >= 1 ? parsedMax : 0
   const activeCount = Math.min(enabledCount, maxTargets)
+  const totalModelCalls = runtime?.stats.totalModelCalls ?? 0
 
   const statusChoices = [...new Set([...PRESET_TRIGGER_STATUSES, ...draft.triggerStatuses])].sort((a, b) => a - b)
   const healthById = new Map<string, FailoverTargetHealth>(
     (runtime?.targets ?? []).map(target => [target.id, target]),
   )
   const cacheEntries = Object.values(runtime?.upstreamCache ?? {})
+
+  const showConfigTab = useCallback(() => {
+    setActiveTab('config')
+  }, [])
+
+  const showStatsTab = useCallback(() => {
+    setActiveTab('stats')
+    props.refresh()
+  }, [props.refresh])
 
   const submitCustomStatus = useCallback(() => {
     if (addCustomStatus(customStatus)) {
@@ -695,341 +707,368 @@ export function LlmFailoverPanel(props: LlmFailoverPanelProps) {
         <p className={css.description}>{t('description')}</p>
       </header>
 
-      <SettingsForm
-        flushStart
-        labels={formLabels(t)}
-        state={state}
-        onSave={props.save}
-        onDiscard={props.discard}
-      >
-        {state.conflicted ? <p className={css.errorText} role="alert">{t('conflict')}</p> : null}
-        {state.savedNotice ? <p className={css.successText} role="status">{t('savedNotice')}</p> : null}
-        {state.validationError === 'numbers' ? <p className={css.errorText} role="alert">{t('validationInvalidNumbers')}</p> : null}
-        {state.validationError === 'emptyTarget' ? <p className={css.errorText} role="alert">{t('validationEmptyTarget')}</p> : null}
-        {state.validationError === 'emptyRefusalFallback'
-          ? <p className={css.errorText} role="alert">{t('validationEmptyRefusalFallback')}</p>
-          : null}
-        {state.dirty ? (
-          <div className={css.actionRow}>
-            <Button variant="outline" size="sm" disabled={state.saving} onClick={props.discard}>
-              {t('discard')}
-            </Button>
-          </div>
-        ) : null}
+      <div className={css.tabBar} role="tablist" aria-label={t('title')}>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'config'}
+          className={clsx(css.tabButton, activeTab === 'config' && css.tabButtonActive)}
+          onClick={showConfigTab}
+        >
+          {t('tabConfig')}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'stats'}
+          className={clsx(css.tabButton, activeTab === 'stats' && css.tabButtonActive)}
+          onClick={showStatsTab}
+        >
+          <span>{t('tabStats')}</span>
+          {totalModelCalls > 0 ? <span className={css.tabBadge}>{String(totalModelCalls)}</span> : null}
+        </button>
+      </div>
 
-        <section className={css.section}>
-          <div className={css.sectionHead}>
-            <h3 className={css.sectionTitle}>{t('policyHeading')}</h3>
-            <Tag tone="info">
-              {`${t('activePoolSummary')}: ${String(activeCount)} / ${String(draft.targets.length)}`}
-            </Tag>
-          </div>
-
-          <div className={css.row}>
-            <div className={css.rowText}>
-              <span className={css.label}>{t('enableLabel')}</span>
-              <span className={css.hint}>{t('enableHint')}</span>
+      {activeTab === 'stats' && (
+        <LlmFailoverStatsView {...props} />
+      )}
+      {activeTab === 'config' && (
+        <SettingsForm
+          flushStart
+          labels={formLabels(t)}
+          state={state}
+          onSave={props.save}
+          onDiscard={props.discard}
+        >
+          {state.conflicted ? <p className={css.errorText} role="alert">{t('conflict')}</p> : null}
+          {state.savedNotice ? <p className={css.successText} role="status">{t('savedNotice')}</p> : null}
+          {state.validationError === 'numbers' ? <p className={css.errorText} role="alert">{t('validationInvalidNumbers')}</p> : null}
+          {state.validationError === 'emptyTarget' ? <p className={css.errorText} role="alert">{t('validationEmptyTarget')}</p> : null}
+          {state.validationError === 'emptyRefusalFallback'
+            ? <p className={css.errorText} role="alert">{t('validationEmptyRefusalFallback')}</p>
+            : null}
+          {state.dirty ? (
+            <div className={css.actionRow}>
+              <Button variant="outline" size="sm" disabled={state.saving} onClick={props.discard}>
+                {t('discard')}
+              </Button>
             </div>
-            <Switch
-              checked={draft.enabled}
-              label={t('enableLabel')}
-              disabled={controlsDisabled}
-              onChange={props.setEnabled}
-            />
-          </div>
+          ) : null}
 
-          <div className={css.fieldGrid}>
-            <div className={css.field}>
-              <label className={css.label} htmlFor="llm-failover-strategy">{t('strategyLabel')}</label>
-              <select
-                id="llm-failover-strategy"
-                className={css.select}
-                value={draft.strategy}
-                disabled={controlsDisabled}
-                onChange={(event) => { props.setStrategy(event.target.value as FailoverStrategy) }}
-              >
-                <option value="failover">{t('strategyFailover')}</option>
-                <option value="round-robin">{t('strategyRoundRobin')}</option>
-              </select>
-              <span className={css.hint}>{t('strategyHint')}</span>
+          <section className={css.section}>
+            <div className={css.sectionHead}>
+              <h3 className={css.sectionTitle}>{t('policyHeading')}</h3>
+              <Tag tone="info">
+                {`${t('activePoolSummary')}: ${String(activeCount)} / ${String(draft.targets.length)}`}
+              </Tag>
             </div>
 
-            <div className={css.field}>
-              <label className={css.label} htmlFor="llm-failover-max-targets">{t('maxTargetsLabel')}</label>
-              <Input
-                id="llm-failover-max-targets"
-                type="number"
-                min={1}
-                max={50}
-                step={1}
-                value={draft.maxTargetsText}
+            <div className={css.row}>
+              <div className={css.rowText}>
+                <span className={css.label}>{t('enableLabel')}</span>
+                <span className={css.hint}>{t('enableHint')}</span>
+              </div>
+              <Switch
+                checked={draft.enabled}
+                label={t('enableLabel')}
                 disabled={controlsDisabled}
-                onChange={handleMaxTargetsChange}
+                onChange={props.setEnabled}
               />
-              <span className={css.hint}>{t('maxTargetsHint')}</span>
+            </div>
+
+            <div className={css.fieldGrid}>
+              <div className={css.field}>
+                <label className={css.label} htmlFor="llm-failover-strategy">{t('strategyLabel')}</label>
+                <select
+                  id="llm-failover-strategy"
+                  className={css.select}
+                  value={draft.strategy}
+                  disabled={controlsDisabled}
+                  onChange={(event) => { props.setStrategy(event.target.value as FailoverStrategy) }}
+                >
+                  <option value="failover">{t('strategyFailover')}</option>
+                  <option value="round-robin">{t('strategyRoundRobin')}</option>
+                </select>
+                <span className={css.hint}>{t('strategyHint')}</span>
+              </div>
+
+              <div className={css.field}>
+                <label className={css.label} htmlFor="llm-failover-max-targets">{t('maxTargetsLabel')}</label>
+                <Input
+                  id="llm-failover-max-targets"
+                  type="number"
+                  min={1}
+                  max={50}
+                  step={1}
+                  value={draft.maxTargetsText}
+                  disabled={controlsDisabled}
+                  onChange={handleMaxTargetsChange}
+                />
+                <span className={css.hint}>{t('maxTargetsHint')}</span>
+              </div>
+
+              <div className={css.field}>
+                <label className={css.label} htmlFor="llm-failover-cooldown">{t('cooldownLabel')}</label>
+                <div className={css.unitRow}>
+                  <Input
+                    id="llm-failover-cooldown"
+                    type="number"
+                    min={0}
+                    max={3600}
+                    step={1}
+                    value={draft.cooldownSecondsText}
+                    disabled={controlsDisabled}
+                    onChange={handleCooldownChange}
+                  />
+                  <span className={css.unit}>{t('secondsUnit')}</span>
+                </div>
+                <span className={css.hint}>{t('cooldownHint')}</span>
+              </div>
+            </div>
+          </section>
+
+          <RefusalFallbackSection
+            refusalFallback={draft.refusalFallback}
+            providers={providers}
+            providerSnapshot={runtime?.upstreamCache[draft.refusalFallback.provider]}
+            models={modelsForProvider(draft.refusalFallback.provider, runtime?.upstreamCache, catalogGroups)}
+            controlsDisabled={controlsDisabled}
+            t={t}
+            onToggleEnabled={props.setRefusalEnabled}
+            onUpdate={props.updateRefusalFallback}
+            onAddKeyword={props.addRefusalKeyword}
+            onRemoveKeyword={props.removeRefusalKeyword}
+            onPullProviderModels={props.pullProviderModels}
+          />
+
+          <section className={css.section}>
+            <h3 className={css.sectionTitle}>{t('triggersHeading')}</h3>
+
+            <div className={css.field}>
+              <span className={css.label}>{t('triggerStatusesLabel')}</span>
+              <span className={css.hint}>{t('triggerStatusesHint')}</span>
+              <div className={css.chipGroup}>
+                {statusChoices.map((status) => {
+                  const selected = draft.triggerStatuses.includes(status)
+                  const isCustom = !PRESET_TRIGGER_STATUSES.includes(status)
+                  return (
+                    <button
+                      key={status}
+                      type="button"
+                      aria-pressed={selected}
+                      disabled={controlsDisabled}
+                      className={clsx(css.chip, selected && css.chipActive)}
+                      onClick={() => {
+                        if (isCustom && selected) props.removeCustomStatus(status)
+                        else props.toggleTriggerStatus(status)
+                      }}
+                    >
+                      {String(status)}
+                      {isCustom ? <span className={css.chipRemove} aria-label={t('removeStatus')}>×</span> : null}
+                    </button>
+                  )
+                })}
+              </div>
+              <div className={css.customStatusRow}>
+                <Input
+                  aria-label={t('customStatusPlaceholder')}
+                  placeholder={t('customStatusPlaceholder')}
+                  value={customStatus}
+                  disabled={controlsDisabled}
+                  onChange={handleCustomStatusChange}
+                  onKeyDown={handleCustomStatusKeyDown}
+                />
+                <Button variant="outline" size="sm" disabled={controlsDisabled} onClick={submitCustomStatus}>
+                  {t('addStatus')}
+                </Button>
+              </div>
+              {state.customStatusError ? <p className={css.errorText} role="alert">{t('invalidStatus')}</p> : null}
             </div>
 
             <div className={css.field}>
-              <label className={css.label} htmlFor="llm-failover-cooldown">{t('cooldownLabel')}</label>
+              <span className={css.label}>{t('triggerCodesLabel')}</span>
+              <span className={css.hint}>{t('triggerCodesHint')}</span>
+              <div className={css.chipGroup}>
+                {PRESET_TRIGGER_CODES.map((code) => {
+                  const selected = draft.triggerCodes.includes(code)
+                  return (
+                    <button
+                      key={code}
+                      type="button"
+                      aria-pressed={selected}
+                      disabled={controlsDisabled}
+                      className={clsx(css.chip, selected && css.chipActive)}
+                      onClick={() => { props.toggleTriggerCode(code) }}
+                    >
+                      {code}
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
+          </section>
+
+          <section className={css.section}>
+            <div className={css.sectionHead}>
+              <h3 className={css.sectionTitle}>{t('upstreamHeading')}</h3>
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={state.pullingAll}
+                onClick={props.pullAllModels}
+              >
+                {state.pullingAll ? t('pullingModels') : t('pullAllModels')}
+              </Button>
+            </div>
+
+            <div className={css.row}>
+              <div className={css.rowText}>
+                <span className={css.label}>{t('autoPullLabel')}</span>
+                <span className={css.hint}>{t('autoPullHint')}</span>
+              </div>
+              <Switch
+                checked={draft.autoPullModels}
+                label={t('autoPullLabel')}
+                disabled={controlsDisabled}
+                onChange={props.setAutoPullModels}
+              />
+            </div>
+
+            <div className={css.field}>
+              <label className={css.label} htmlFor="llm-failover-refresh-interval">{t('refreshIntervalLabel')}</label>
               <div className={css.unitRow}>
                 <Input
-                  id="llm-failover-cooldown"
+                  id="llm-failover-refresh-interval"
                   type="number"
                   min={0}
-                  max={3600}
+                  max={1440}
                   step={1}
-                  value={draft.cooldownSecondsText}
+                  value={draft.refreshIntervalMinutesText}
                   disabled={controlsDisabled}
-                  onChange={handleCooldownChange}
+                  onChange={handleRefreshIntervalChange}
                 />
-                <span className={css.unit}>{t('secondsUnit')}</span>
+                <span className={css.unit}>{t('minutesUnit')}</span>
               </div>
-              <span className={css.hint}>{t('cooldownHint')}</span>
+              <span className={css.hint}>{t('refreshIntervalHint')}</span>
             </div>
-          </div>
-        </section>
 
-        <RefusalFallbackSection
-          refusalFallback={draft.refusalFallback}
-          providers={providers}
-          providerSnapshot={runtime?.upstreamCache[draft.refusalFallback.provider]}
-          models={modelsForProvider(draft.refusalFallback.provider, runtime?.upstreamCache, catalogGroups)}
-          controlsDisabled={controlsDisabled}
-          t={t}
-          onToggleEnabled={props.setRefusalEnabled}
-          onUpdate={props.updateRefusalFallback}
-          onAddKeyword={props.addRefusalKeyword}
-          onRemoveKeyword={props.removeRefusalKeyword}
-          onPullProviderModels={props.pullProviderModels}
-        />
-
-        <section className={css.section}>
-          <h3 className={css.sectionTitle}>{t('triggersHeading')}</h3>
-
-          <div className={css.field}>
-            <span className={css.label}>{t('triggerStatusesLabel')}</span>
-            <span className={css.hint}>{t('triggerStatusesHint')}</span>
-            <div className={css.chipGroup}>
-              {statusChoices.map((status) => {
-                const selected = draft.triggerStatuses.includes(status)
-                const isCustom = !PRESET_TRIGGER_STATUSES.includes(status)
-                return (
-                  <button
-                    key={status}
-                    type="button"
-                    aria-pressed={selected}
-                    disabled={controlsDisabled}
-                    className={clsx(css.chip, selected && css.chipActive)}
-                    onClick={() => {
-                      if (isCustom && selected) props.removeCustomStatus(status)
-                      else props.toggleTriggerStatus(status)
-                    }}
-                  >
-                    {String(status)}
-                    {isCustom ? <span className={css.chipRemove} aria-label={t('removeStatus')}>×</span> : null}
-                  </button>
-                )
-              })}
-            </div>
-            <div className={css.customStatusRow}>
-              <Input
-                aria-label={t('customStatusPlaceholder')}
-                placeholder={t('customStatusPlaceholder')}
-                value={customStatus}
-                disabled={controlsDisabled}
-                onChange={handleCustomStatusChange}
-                onKeyDown={handleCustomStatusKeyDown}
-              />
-              <Button variant="outline" size="sm" disabled={controlsDisabled} onClick={submitCustomStatus}>
-                {t('addStatus')}
-              </Button>
-            </div>
-            {state.customStatusError ? <p className={css.errorText} role="alert">{t('invalidStatus')}</p> : null}
-          </div>
-
-          <div className={css.field}>
-            <span className={css.label}>{t('triggerCodesLabel')}</span>
-            <span className={css.hint}>{t('triggerCodesHint')}</span>
-            <div className={css.chipGroup}>
-              {PRESET_TRIGGER_CODES.map((code) => {
-                const selected = draft.triggerCodes.includes(code)
-                return (
-                  <button
-                    key={code}
-                    type="button"
-                    aria-pressed={selected}
-                    disabled={controlsDisabled}
-                    className={clsx(css.chip, selected && css.chipActive)}
-                    onClick={() => { props.toggleTriggerCode(code) }}
-                  >
-                    {code}
-                  </button>
-                )
-              })}
-            </div>
-          </div>
-        </section>
-
-        <section className={css.section}>
-          <div className={css.sectionHead}>
-            <h3 className={css.sectionTitle}>{t('upstreamHeading')}</h3>
-            <Button
-              variant="outline"
-              size="sm"
-              disabled={state.pullingAll}
-              onClick={props.pullAllModels}
-            >
-              {state.pullingAll ? t('pullingModels') : t('pullAllModels')}
-            </Button>
-          </div>
-
-          <div className={css.row}>
-            <div className={css.rowText}>
-              <span className={css.label}>{t('autoPullLabel')}</span>
-              <span className={css.hint}>{t('autoPullHint')}</span>
-            </div>
-            <Switch
-              checked={draft.autoPullModels}
-              label={t('autoPullLabel')}
-              disabled={controlsDisabled}
-              onChange={props.setAutoPullModels}
-            />
-          </div>
-
-          <div className={css.field}>
-            <label className={css.label} htmlFor="llm-failover-refresh-interval">{t('refreshIntervalLabel')}</label>
-            <div className={css.unitRow}>
-              <Input
-                id="llm-failover-refresh-interval"
-                type="number"
-                min={0}
-                max={1440}
-                step={1}
-                value={draft.refreshIntervalMinutesText}
-                disabled={controlsDisabled}
-                onChange={handleRefreshIntervalChange}
-              />
-              <span className={css.unit}>{t('minutesUnit')}</span>
-            </div>
-            <span className={css.hint}>{t('refreshIntervalHint')}</span>
-          </div>
-
-          {cacheEntries.length > 0 ? (
-            <div className={css.cacheGrid}>
-              {cacheEntries.map(entry => (
-                <div key={entry.provider} className={css.cacheCard}>
-                  <div className={css.cacheHeader}>
-                    <span className={css.providerName}>{entry.providerName}</span>
-                    <Tag tone={sourceTone(entry)}>
-                      {entry.fetching ? t('pullingModels') : sourceLabel(entry, t)}
-                    </Tag>
-                  </div>
-                  <span className={css.cacheMeta}>
-                    {`${String(entry.models.length)} ${t('modelsCount')} · ${
-                      entry.fetchedAt === null ? t('neverPulled') : new Date(entry.fetchedAt).toLocaleTimeString()
-                    }`}
-                  </span>
-                  {entry.error !== undefined ? (
-                    <span className={css.cacheError}>{`${t('upstreamError')}: ${entry.error}`}</span>
-                  ) : null}
-                </div>
-              ))}
-            </div>
-          ) : null}
-        </section>
-
-        <section className={css.section}>
-          <div className={css.sectionHead}>
-            <div className={css.rowText}>
-              <h3 className={css.sectionTitle}>{t('targetsHeading')}</h3>
-              <span className={css.hint}>{t('targetsHint')}</span>
-            </div>
-            <Button variant="outline" size="sm" disabled={controlsDisabled} onClick={handleAddTarget}>
-              {t('addTarget')}
-            </Button>
-          </div>
-          <p className={css.hint}>{t('adoptNotice')}</p>
-
-          {draft.targets.length === 0 ? (
-            <p className={css.emptyText}>{t('targetsEmpty')}</p>
-          ) : (
-            <div className={css.targetList}>
-              {draft.targets.map((target, index) => (
-                <TargetCard
-                  key={target.id}
-                  target={target}
-                  index={index}
-                  total={draft.targets.length}
-                  role={slotRoles[index] ?? 'disabled'}
-                  health={healthById.get(target.id)}
-                  providerSnapshot={runtime?.upstreamCache[target.provider]}
-                  models={modelsForProvider(target.provider, runtime?.upstreamCache, catalogGroups)}
-                  providers={providers}
-                  customProviderMode={customProviders[target.id] === true}
-                  controlsDisabled={controlsDisabled}
-                  t={t}
-                  onToggleCustomProvider={handleToggleCustomProvider}
-                  onUpdateTarget={props.updateTarget}
-                  onDuplicateTarget={props.duplicateTargetForNewModel}
-                  onMoveTarget={props.moveTarget}
-                  onRemoveTarget={props.removeTarget}
-                  onResetHealth={props.resetHealth}
-                  onPullProviderModels={props.pullProviderModels}
-                />
-              ))}
-            </div>
-          )}
-        </section>
-
-        <section className={css.section}>
-          <div className={css.sectionHead}>
-            <div className={css.rowText}>
-              <h3 className={css.sectionTitle}>{t('statusHeading')}</h3>
-              <span className={css.hint}>
-                {`${t('cursorLabel')}: ${String(runtime?.activeCursor ?? 0)} · ${t('refusalRecoveriesLabel')}: ${String(runtime?.refusalFallbackCount ?? 0)}`}
-              </span>
-            </div>
-            <div className={css.actionRow}>
-              <Button variant="outline" size="sm" onClick={handleResetAllHealth}>
-                {t('resetAllHealth')}
-              </Button>
-              <Button variant="ghost" size="sm" onClick={props.refresh}>
-                {t('retryLoad')}
-              </Button>
-            </div>
-          </div>
-
-          {state.loadError !== null ? (
-            <p className={css.errorText} role="alert">{`${t('loadError')} ${state.loadError}`}</p>
-          ) : null}
-
-          <div className={css.field}>
-            <span className={css.label}>{t('recentEventsHeading')}</span>
-            {runtime === null || runtime.recentEvents.length === 0 ? (
-              <p className={css.emptyText}>{t('recentEventsEmpty')}</p>
-            ) : (
-              <ul className={css.eventsList}>
-                {runtime.recentEvents.map((event, index) => (
-                  <li key={`${String(event.timestamp)}-${String(index)}`} className={css.eventRow}>
-                    <span className={css.eventRoute}>
-                      {`${event.fromProvider}/${event.fromModel} → ${event.toProvider}/${event.toModel}`}
-                    </span>
-                    <span className={css.eventMeta}>
-                      {event.trigger === 'refusal' ? <Tag tone="info">{t('eventRefusal')}</Tag> : null}
-                      <Tag tone={event.succeeded ? 'success' : 'danger'}>
-                        {event.succeeded ? t('eventSucceeded') : t('eventFailed')}
+            {cacheEntries.length > 0 ? (
+              <div className={css.cacheGrid}>
+                {cacheEntries.map(entry => (
+                  <div key={entry.provider} className={css.cacheCard}>
+                    <div className={css.cacheHeader}>
+                      <span className={css.providerName}>{entry.providerName}</span>
+                      <Tag tone={sourceTone(entry)}>
+                        {entry.fetching ? t('pullingModels') : sourceLabel(entry, t)}
                       </Tag>
-                      {event.status !== undefined ? <Tag tone="warning">{`${t('httpLabel')} ${String(event.status)}`}</Tag> : null}
-                      <span>{event.code}</span>
-                      <span>{new Date(event.timestamp).toLocaleTimeString()}</span>
+                    </div>
+                    <span className={css.cacheMeta}>
+                      {`${String(entry.models.length)} ${t('modelsCount')} · ${
+                        entry.fetchedAt === null ? t('neverPulled') : new Date(entry.fetchedAt).toLocaleTimeString()
+                      }`}
                     </span>
-                  </li>
+                    {entry.error !== undefined ? (
+                      <span className={css.cacheError}>{`${t('upstreamError')}: ${entry.error}`}</span>
+                    ) : null}
+                  </div>
                 ))}
-              </ul>
+              </div>
+            ) : null}
+          </section>
+
+          <section className={css.section}>
+            <div className={css.sectionHead}>
+              <div className={css.rowText}>
+                <h3 className={css.sectionTitle}>{t('targetsHeading')}</h3>
+                <span className={css.hint}>{t('targetsHint')}</span>
+              </div>
+              <Button variant="outline" size="sm" disabled={controlsDisabled} onClick={handleAddTarget}>
+                {t('addTarget')}
+              </Button>
+            </div>
+            <p className={css.hint}>{t('adoptNotice')}</p>
+
+            {draft.targets.length === 0 ? (
+              <p className={css.emptyText}>{t('targetsEmpty')}</p>
+            ) : (
+              <div className={css.targetList}>
+                {draft.targets.map((target, index) => (
+                  <TargetCard
+                    key={target.id}
+                    target={target}
+                    index={index}
+                    total={draft.targets.length}
+                    role={slotRoles[index] ?? 'disabled'}
+                    health={healthById.get(target.id)}
+                    providerSnapshot={runtime?.upstreamCache[target.provider]}
+                    models={modelsForProvider(target.provider, runtime?.upstreamCache, catalogGroups)}
+                    providers={providers}
+                    customProviderMode={customProviders[target.id] === true}
+                    controlsDisabled={controlsDisabled}
+                    t={t}
+                    onToggleCustomProvider={handleToggleCustomProvider}
+                    onUpdateTarget={props.updateTarget}
+                    onDuplicateTarget={props.duplicateTargetForNewModel}
+                    onMoveTarget={props.moveTarget}
+                    onRemoveTarget={props.removeTarget}
+                    onResetHealth={props.resetHealth}
+                    onPullProviderModels={props.pullProviderModels}
+                  />
+                ))}
+              </div>
             )}
-          </div>
-        </section>
-      </SettingsForm>
+          </section>
+
+          <section className={css.section}>
+            <div className={css.sectionHead}>
+              <div className={css.rowText}>
+                <h3 className={css.sectionTitle}>{t('statusHeading')}</h3>
+                <span className={css.hint}>
+                  {`${t('cursorLabel')}: ${String(runtime?.activeCursor ?? 0)} · ${t('refusalRecoveriesLabel')}: ${String(runtime?.refusalFallbackCount ?? 0)}`}
+                </span>
+              </div>
+              <div className={css.actionRow}>
+                <Button variant="outline" size="sm" onClick={handleResetAllHealth}>
+                  {t('resetAllHealth')}
+                </Button>
+                <Button variant="ghost" size="sm" onClick={props.refresh}>
+                  {t('retryLoad')}
+                </Button>
+              </div>
+            </div>
+
+            {state.loadError !== null ? (
+              <p className={css.errorText} role="alert">{`${t('loadError')} ${state.loadError}`}</p>
+            ) : null}
+
+            <div className={css.field}>
+              <span className={css.label}>{t('recentEventsHeading')}</span>
+              {runtime === null || runtime.recentEvents.length === 0 ? (
+                <p className={css.emptyText}>{t('recentEventsEmpty')}</p>
+              ) : (
+                <ul className={css.eventsList}>
+                  {runtime.recentEvents.map((event, index) => (
+                    <li key={`${String(event.timestamp)}-${String(index)}`} className={css.eventRow}>
+                      <span className={css.eventRoute}>
+                        {`${event.fromProvider}/${event.fromModel} → ${event.toProvider}/${event.toModel}`}
+                      </span>
+                      <span className={css.eventMeta}>
+                        {event.trigger === 'refusal' ? <Tag tone="info">{t('eventRefusal')}</Tag> : null}
+                        <Tag tone={event.succeeded ? 'success' : 'danger'}>
+                          {event.succeeded ? t('eventSucceeded') : t('eventFailed')}
+                        </Tag>
+                        {event.status !== undefined ? <Tag tone="warning">{`${t('httpLabel')} ${String(event.status)}`}</Tag> : null}
+                        <span>{event.code}</span>
+                        <span>{new Date(event.timestamp).toLocaleTimeString()}</span>
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          </section>
+        </SettingsForm>
+      )}
     </div>
   )
 }

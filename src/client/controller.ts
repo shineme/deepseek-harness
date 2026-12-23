@@ -120,6 +120,7 @@ export interface LlmFailoverPanelFace {
   pullProviderModels: (provider: string, force?: boolean) => void
   pullAllModels: () => void
   resetHealth: (targetId?: string) => void
+  resetStats: () => void
   refresh: () => void
   save: () => void
   discard: () => void
@@ -324,6 +325,7 @@ export class LlmFailoverPanelController {
       pullProviderModels: (provider, force = true) => { void this.pullProviderModels(provider, force) },
       pullAllModels: () => { void this.pullAllModels() },
       resetHealth: (targetId) => { void this.resetHealth(targetId) },
+      resetStats: () => { void this.resetStats() },
       refresh: () => { void this.load() },
       save: () => { void this.save() },
       discard: () => { this.discard() },
@@ -613,6 +615,15 @@ export class LlmFailoverPanelController {
   async resetHealth(targetId?: string): Promise<void> {
     if (this.isDisposed()) return
     const res = await this.ctx.remote.llmFailover.resetHealth(targetId)
+    if (this.isDisposed() || !res.ok) return
+    this.runtime = res.value
+    this.publish()
+  }
+
+  /** Clear cumulative usage, rotation, error-reason, and refusal statistics. */
+  async resetStats(): Promise<void> {
+    if (this.isDisposed()) return
+    const res = await this.ctx.remote.llmFailover.resetStats()
     if (this.isDisposed() || !res.ok) return
     this.runtime = res.value
     this.publish()

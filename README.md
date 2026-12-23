@@ -30,9 +30,14 @@ A standalone DeepSeek Harness plugin bundle providing multi-LLM / multi-model fa
    - **流式中途拒绝**（如 DeepSeek Messages 输出部分内容后以 `refusal` 结束）：同时兼容 `agent/request-finish`（DSH `0.3.0-rc.5+` / `0.4.0+`）与 `agent/request-error`（DSH `0.3.0-rc.4`），让 `agent-loop` 撤回部分内容至 `assistant/attempt`，随后单次重试至替代模型（每步最多一次防死循环）。
    - **成功后返回原模型继续**：不冷却原模型、不修改会话选中的默认模型、自动剥离跨模型 `replayState`，并在 `round-robin` 模式下回退游标，确保下一次请求回到原模型。
 
-6. **独立可视化配置面板**
-   - 同时挂载在 **设置 → LLM 轮询**、**插件** 页面及 `dsh-llm-failover` 组合包详情页（支持 `en`、`zh`、`ja`、`es`、`fr`、`de`、`ru`、`pt` 8 种语言）。
-   - 展示活跃/待命/禁用状态、冷却倒计时、拒绝回退次数、上游缓存状态与最近切换日志。
+6. **独立可视化配置与统计面板**
+   - 配置面板同时挂载在 **设置 → LLM 轮询**、**插件** 页面及 `dsh-llm-failover` 组合包详情页（支持 `en`、`zh`、`ja`、`es`、`fr`、`de`、`ru`、`pt` 8 种语言）。
+   - **运行统计面板**同时提供左侧栏独立入口 **轮询统计** 与配置页内的 **运行统计** 标签页，实时统计：
+     - **模型调用次数**：总请求数、总调用数、成功数、报错数、审查拒绝数，以及各 `provider/model` 维度的明细表（含故障切入 / 审查回退切入次数与最近调用时间）。
+     - **轮换与故障切换次数**：`failover` 切换次数（成功 / 失败）及 `round-robin` 循环轮换次数。
+     - **上游出错原因**：按分类（触发轮换 / 道德审查 / 其他错误）、HTTP 状态码与错误码聚合展示计数、占比条、最近路由及错误摘要。
+     - **道德审查回退备用次数**：触发总次数、成功 / 失败次数以及当前配置的备用模型路由。
+   - 支持切换记录按 **全部 / 故障切换 / 审查回退** 筛选，以及 **清空统计**（`resetStats`，保留节点冷却状态）。
    - 内置预构建 `lib/` 产物（`lib/index.js`、`lib/client.js`、`lib/typert.host.js`、`lib/typert.remote-client.js`），无需在用户机器上执行构建脚本。
 
 ## 安装方式 / Installation

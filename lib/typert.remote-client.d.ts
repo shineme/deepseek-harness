@@ -4,7 +4,7 @@ import type {
   TypertRemoteInfo,
   TypertRemoteMethod,
 } from '@deepseek-ai/dsh-typert-protocol'
-import type { AdoptUpstreamModelResult, FailoverRuntimeStatus, ProviderUpstreamModelsSnapshot, PulledUpstreamModel } from 'dsh-llm-failover/types'
+import type { AdoptUpstreamModelResult, FailoverRuntimeStatus, ProviderUpstreamModelsSnapshot, PulledUpstreamModel } from '@deepseek-ai/dsh-llm-failover/types'
 
 declare module '@deepseek-ai/dsh-typert-protocol' {
   interface TypertRemoteNamespace$6c6c6d4661696c6f766572 {
@@ -13,6 +13,7 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
     pullAllUpstreamModels: () => Promise<RemoteResult<Record<string, ProviderUpstreamModelsSnapshot>>>
     pullUpstreamModels: (provider: string, force?: boolean) => Promise<RemoteResult<ProviderUpstreamModelsSnapshot>>
     resetHealth: (targetId?: string) => Promise<RemoteResult<FailoverRuntimeStatus>>
+    resetStats: () => Promise<RemoteResult<FailoverRuntimeStatus>>
   }
   interface TypertRemoteMap {
     'llmFailover/adoptUpstreamModel': (provider: string, model: PulledUpstreamModel) => Promise<RemoteResult<AdoptUpstreamModelResult>>
@@ -20,6 +21,7 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
     'llmFailover/pullAllUpstreamModels': () => Promise<RemoteResult<Record<string, ProviderUpstreamModelsSnapshot>>>
     'llmFailover/pullUpstreamModels': (provider: string, force?: boolean) => Promise<RemoteResult<ProviderUpstreamModelsSnapshot>>
     'llmFailover/resetHealth': (targetId?: string) => Promise<RemoteResult<FailoverRuntimeStatus>>
+    'llmFailover/resetStats': () => Promise<RemoteResult<FailoverRuntimeStatus>>
   }
   interface TypertRemoteNamespaceMap {
     'llmFailover': TypertRemoteNamespace$6c6c6d4661696c6f766572
@@ -32,6 +34,7 @@ export declare const TYPERT_REMOTE: TypertRemoteInfo<{
   readonly 'llmFailover/pullAllUpstreamModels': TypertRemoteMethod<{  }, Record<string, ProviderUpstreamModelsSnapshot>>
   readonly 'llmFailover/pullUpstreamModels': TypertRemoteMethod<{ readonly 'provider': string; readonly 'force'?: boolean }, ProviderUpstreamModelsSnapshot>
   readonly 'llmFailover/resetHealth': TypertRemoteMethod<{ readonly 'targetId'?: string }, FailoverRuntimeStatus>
+  readonly 'llmFailover/resetStats': TypertRemoteMethod<{  }, FailoverRuntimeStatus>
 }>
 export default TYPERT_REMOTE
 //# sourceMappingURL=typert.remote-client.d.ts.map

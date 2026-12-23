@@ -263,6 +263,13 @@ export class FailoverPool {
   }
 
   /**
+   * Clear recent transition events without modifying route cooldowns or cursor.
+   */
+  clearEvents(): void {
+    this.recent.length = 0
+  }
+
+  /**
    * Clear cooldown and error counters for one target slot id, or all routes when omitted.
    * @param targets - configured target list used to resolve a target id to route keys.
    * @param targetId - optional slot id to reset; omission resets every route and cursor.

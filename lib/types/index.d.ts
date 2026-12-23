@@ -16,6 +16,8 @@ export type { FailoverTargetConfig, RefusalFallbackConfig } from './config.ts';
 export { extractHttpStatus, hasRefusalFallback, isContentRefusal, shouldFailover } from './matcher.ts';
 export { activePoolOf, effectiveCooldownMs, FailoverPool, MAX_RECENT_EVENTS, targetKeyOf } from './pool.ts';
 export type { AttemptCandidate } from './pool.ts';
+export { FailoverStatsTracker, MAX_ERROR_REASON_STATS, MAX_ERROR_SAMPLE_LENGTH, MAX_MODEL_CALL_STATS, } from './stats.ts';
+export type { ModelCallOutcome, ModelCallRole } from './stats.ts';
 export { buildListingUrl, parseUpstreamModelsPayload, UpstreamModelPuller } from './upstream-puller.ts';
 export type { UpstreamPullerOptions } from './upstream-puller.ts';
 export type * from './types.ts';
@@ -148,6 +150,7 @@ export declare class LlmFailoverService extends TypertRemoteService {
         }>>>, "volatile-defined">;
     }>>, "plain">;
     private readonly pool;
+    private readonly stats;
     private readonly puller;
     private readonly now;
     private readonly autoPullOnStart;
@@ -156,7 +159,6 @@ export declare class LlmFailoverService extends TypertRemoteService {
     private readonly pendingMidStreamRefusal;
     private readonly lastStreamRouteBySignal;
     private readonly midStreamRefusalRetriedSteps;
-    private refusalFallbackCount;
     private refreshTimer;
     private debounceTimer;
     private currentRefreshIntervalMs;
@@ -176,6 +178,7 @@ export declare class LlmFailoverService extends TypertRemoteService {
     private handleAgentRequestFinish;
     private handleLegacyAgentRequestError;
     private handleStream;
+    private observePassthroughStream;
     private executeRefusalOverride;
     private executeWithFailover;
     /**
@@ -203,6 +206,12 @@ export declare class LlmFailoverService extends TypertRemoteService {
      * @returns updated runtime status snapshot.
      */
     resetHealth(targetId?: string): FailoverRuntimeStatus;
+    /**
+     * Clear cumulative failover statistics, model call breakdowns, error-reason
+     * buckets, and recent transition logs without clearing active cooldowns.
+     * @returns updated runtime status snapshot.
+     */
+    resetStats(): FailoverRuntimeStatus;
     /**
      * Append a pulled upstream model to a provider's explicit `models` list in
      * settings when one exists and does not already include `model.id`. This lets

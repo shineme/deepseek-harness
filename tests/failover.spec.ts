@@ -696,4 +696,130 @@ describe('LlmFailoverService', () => {
     expect(nextTurn.some(c => c.type === 'text-delta' && c.text === 'back on primary')).toBe(true)
     expect(ctx.llmFailover.getStatus().refusalFallbackCount).toBe(1)
   })
+
+  it('tracks model calls, failover switches, upstream error reasons, and resetStats without clearing cooldowns', async () => {
+    let now = 5_000
+    const controls = makeConfig({
+      maxTargets: 4,
+      cooldownMs: 30_000,
+      targets: [
+        { id: 't1', provider: 'openai', model: 'gpt-4o', enabled: true },
+        { id: 't2', provider: 'openai', model: 'gpt-4.1', enabled: true },
+        { id: 't3', provider: 'openai', model: 'gpt-4o-mini', enabled: true },
+        { id: 't4', provider: 'openai', model: 'gpt-4o-backup', enabled: true },
+      ],
+    })
+    const { ctx, failover } = await createHarness(controls, () => now)
+    const adapter = new RoutingAdapter()
+    adapter.queue('gpt-4o', failStatus(429, 'RATE_LIMIT', 'Too many requests'))
+    adapter.queue('gpt-4.1', failStatus(500, 'SERVER', 'Upstream crash'))
+    adapter.queue('gpt-4o-mini', failStatus(403, 'AUTH', 'Forbidden key'))
+    adapter.queue('gpt-4o-backup', okText('ok from backup'))
+    ctx.llm.registerAdapter(['openai'], adapter)
+
+    await collect(ctx.llm.stream(baseRequest('openai', 'gpt-4o')))
+    const { stats } = failover.getStatus()
+    expect(stats.startedAt).toBe(5_000)
+    expect(stats.totalRequests).toBe(1)
+    expect(stats.totalModelCalls).toBe(4)
+    expect(stats.totalSuccessCalls).toBe(1)
+    expect(stats.totalUpstreamErrors).toBe(3)
+    expect(stats.totalFailoverSwitches).toBe(3)
+    expect(stats.successfulFailoverSwitches).toBe(1)
+    expect(stats.failedFailoverSwitches).toBe(2)
+    expect(stats.totalRoundRobinRotations).toBe(0)
+    expect(stats.totalRefusalFallbacks).toBe(0)
+    expect(stats.modelCalls.map(item => `${item.model}:${String(item.totalCalls)}:${String(item.failoverInCount)}:${String(item.successCalls)}`)).toEqual([
+      'gpt-4o:1:0:0',
+      'gpt-4.1:1:1:0',
+      'gpt-4o-mini:1:1:0',
+      'gpt-4o-backup:1:1:1',
+    ])
+    expect(stats.errorReasons.map(item => `${item.kind}:${String(item.status)}:${item.code}:${String(item.count)}`).sort()).toEqual([
+      'failover:403:AUTH:1',
+      'failover:429:RATE_LIMIT:1',
+      'failover:500:SERVER:1',
+    ])
+
+    // resetStats clears stats and recentEvents but preserves cooldowns.
+    now = 6_000
+    const afterReset = failover.resetStats()
+    expect(afterReset.stats.startedAt).toBe(6_000)
+    expect(afterReset.stats.totalRequests).toBe(0)
+    expect(afterReset.stats.totalModelCalls).toBe(0)
+    expect(afterReset.stats.modelCalls).toEqual([])
+    expect(afterReset.stats.errorReasons).toEqual([])
+    expect(afterReset.recentEvents).toEqual([])
+    expect(afterReset.targets[0]?.healthy).toBe(false)
+    expect(afterReset.targets[0]?.cooldownUntil).toBe(35_000)
+  })
+
+  it('tracks round-robin rotations, refusal fallbacks, and passthrough calls/errors', async () => {
+    const controls = makeConfig({
+      strategy: 'round-robin',
+      maxTargets: 2,
+      targets: [
+        { id: 'rr1', provider: 'p1', model: 'm1', enabled: true },
+        { id: 'rr2', provider: 'p2', model: 'm2', enabled: true },
+      ],
+      refusalFallback: {
+        enabled: true,
+        provider: 'safe',
+        model: 'safe-m',
+        customKeywords: [],
+      },
+    })
+    const { ctx, failover } = await createHarness(controls)
+    const p1 = new RoutingAdapter()
+    const p2 = new RoutingAdapter()
+    const safe = new RoutingAdapter()
+    p1.queue('m1', okText('p1 ok'), failMessageOnly('CONTENT_REFUSED', 'blocked'))
+    p2.queue('m2', okText('p2 rotated ok'))
+    safe.queue('safe-m', okText('safe reply'), failStatus(500, 'SERVER', 'safe down'))
+    ctx.llm.registerAdapter(['p1'], p1)
+    ctx.llm.registerAdapter(['p2'], p2)
+    ctx.llm.registerAdapter(['safe'], safe)
+
+    // Request 1 hits p1/m1 (cursor 0 -> 1).
+    await collect(ctx.llm.stream(baseRequest('p1', 'm1')))
+    // Request 2 requests p1/m1 but round-robin rotates to p2/m2 (cursor 1 -> 0).
+    await collect(ctx.llm.stream(baseRequest('p1', 'm1')))
+    // Request 3 hits p1/m1, refuses, invokes safe/safe-m (succeeds).
+    await collect(ctx.llm.stream(baseRequest('p1', 'm1')))
+    // Request 4 hits p1/m1, refuses again, safe/safe-m fails 500.
+    p1.queue('m1', failMessageOnly('CONTENT_REFUSED', 'blocked again'))
+    await collect(ctx.llm.stream(baseRequest('p1', 'm1')))
+
+    const afterRr = failover.getStatus().stats
+    expect(afterRr.totalRequests).toBe(4)
+    expect(afterRr.totalRoundRobinRotations).toBe(1)
+    expect(afterRr.totalRefusalFallbacks).toBe(2)
+    expect(afterRr.successfulRefusalFallbacks).toBe(1)
+    expect(afterRr.failedRefusalFallbacks).toBe(1)
+    expect(afterRr.errorReasons.find(r => r.kind === 'refusal' && r.code === 'CONTENT_REFUSED')?.count).toBe(2)
+    expect(afterRr.errorReasons.find(r => r.kind === 'other' && r.status === 500)?.count).toBe(1)
+    expect(afterRr.modelCalls.find(m => m.model === 'safe-m')).toMatchObject({
+      totalCalls: 2,
+      successCalls: 1,
+      errorCalls: 1,
+      refusalFallbackInCount: 2,
+    })
+
+    // Passthrough path (empty targets, refusal disabled) still records calls and errors.
+    controls.targets.set([])
+    controls.refusalFallback.set({ enabled: false, provider: '', model: '', customKeywords: [] })
+    p1.queue('m1', okText('pass ok'), failStatus(400, 'INVALID_REQUEST', 'bad payload'))
+    await collect(ctx.llm.stream(baseRequest('p1', 'm1')))
+    await collect(ctx.llm.stream(baseRequest('p1', 'm1')))
+
+    const afterPass = failover.getStatus().stats
+    expect(afterPass.totalRequests).toBe(6)
+    expect(afterPass.modelCalls.find(m => m.model === 'm1')).toMatchObject({
+      totalCalls: 5,
+      successCalls: 2,
+      errorCalls: 1,
+      refusalCalls: 2,
+    })
+    expect(afterPass.errorReasons.find(r => r.kind === 'other' && r.status === 400 && r.code === 'INVALID_REQUEST')?.count).toBe(1)
+  })
 })

@@ -18,6 +18,7 @@ import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import { Config, snapshotConfig } from './config.ts'
 import { extractHttpStatus, hasRefusalFallback, isContentRefusal, shouldFailover } from './matcher.ts'
 import { activePoolOf, FailoverPool, targetKeyOf, type AttemptCandidate } from './pool.ts'
+import { FailoverStatsTracker } from './stats.ts'
 import { UpstreamModelPuller } from './upstream-puller.ts'
 import type {
   AdoptUpstreamModelResult,
@@ -43,6 +44,13 @@ export type { FailoverTargetConfig, RefusalFallbackConfig } from './config.ts'
 export { extractHttpStatus, hasRefusalFallback, isContentRefusal, shouldFailover } from './matcher.ts'
 export { activePoolOf, effectiveCooldownMs, FailoverPool, MAX_RECENT_EVENTS, targetKeyOf } from './pool.ts'
 export type { AttemptCandidate } from './pool.ts'
+export {
+  FailoverStatsTracker,
+  MAX_ERROR_REASON_STATS,
+  MAX_ERROR_SAMPLE_LENGTH,
+  MAX_MODEL_CALL_STATS,
+} from './stats.ts'
+export type { ModelCallOutcome, ModelCallRole } from './stats.ts'
 export { buildListingUrl, parseUpstreamModelsPayload, UpstreamModelPuller } from './upstream-puller.ts'
 export type { UpstreamPullerOptions } from './upstream-puller.ts'
 export type * from './types.ts'
@@ -191,6 +199,7 @@ export class LlmFailoverService extends TypertRemoteService {
   static Config = Config
 
   private readonly pool = new FailoverPool()
+  private readonly stats: FailoverStatsTracker
   private readonly puller: UpstreamModelPuller
   private readonly now: () => number
   private readonly autoPullOnStart: boolean
@@ -199,7 +208,6 @@ export class LlmFailoverService extends TypertRemoteService {
   private readonly pendingMidStreamRefusal = new WeakMap<AbortSignal, PendingRefusalOverride>()
   private readonly lastStreamRouteBySignal = new WeakMap<AbortSignal, StreamRoute>()
   private readonly midStreamRefusalRetriedSteps = new Set<string>()
-  private refusalFallbackCount = 0
   private refreshTimer: ReturnType<typeof setInterval> | undefined
   private debounceTimer: ReturnType<typeof setTimeout> | undefined
   private currentRefreshIntervalMs = 0
@@ -217,6 +225,7 @@ export class LlmFailoverService extends TypertRemoteService {
   ) {
     super(ctx, 'llmFailover', { namespace: 'llmFailover' })
     this.now = internals.now ?? Date.now
+    this.stats = new FailoverStatsTracker(this.now())
     this.autoPullOnStart = internals.autoPullOnStart ?? true
     this.pullDebounceMs = internals.pullDebounceMs ?? DEFAULT_PULL_DEBOUNCE_MS
     this.puller = new UpstreamModelPuller(ctx, {
@@ -393,14 +402,21 @@ export class LlmFailoverService extends TypertRemoteService {
     next: () => Promise<RequestFinishAction>,
   ): Promise<RequestFinishAction> {
     const recorded = this.lastStreamRouteBySignal.get(payload.signal)
-    const current = recorded === undefined ? payload.agent.model.current() : undefined
-    const route: StreamRoute = recorded ?? (current !== undefined
-      ? {
-        provider: current.provider,
-        model: current.model,
-        ...current.reasoningEffort === undefined ? {} : { reasoningEffort: current.reasoningEffort },
+    let route: StreamRoute
+    if (recorded !== undefined) {
+      route = recorded
+    } else {
+      const current = payload.agent.model.current()
+      if (current !== undefined) {
+        route = {
+          provider: current.provider,
+          model: current.model,
+          ...current.reasoningEffort === undefined ? {} : { reasoningEffort: current.reasoningEffort },
+        }
+      } else {
+        route = { provider: payload.provider, model: '' }
       }
-      : { provider: payload.provider, model: '' })
+    }
     return this.handleMidStreamRefusalFailure({
       sessionId: payload.agent.session.id,
       turn: payload.turn,
@@ -436,7 +452,9 @@ export class LlmFailoverService extends TypertRemoteService {
     }
     const candidates = this.pool.buildAttemptPlan(options, settings, this.now())
     if (candidates.length === 0) {
-      if (!hasRefusalFallback(settings)) return next()
+      if (!hasRefusalFallback(settings)) {
+        return this.observePassthroughStream(options, next, settings)
+      }
       const originalCandidate: AttemptCandidate = {
         key: targetKeyOf(options.provider, options.model, options.reasoningEffort),
         provider: options.provider,
@@ -448,6 +466,61 @@ export class LlmFailoverService extends TypertRemoteService {
     }
     const poolSize = settings.strategy === 'round-robin' ? candidates.length : activePoolOf(settings).length
     return this.executeWithFailover(options, next, candidates, settings, poolSize)
+  }
+
+  private async * observePassthroughStream(
+    options: GenerateOptions,
+    next: () => AsyncIterable<StreamChunk>,
+    settings: FailoverSettings,
+  ): AsyncGenerator<StreamChunk> {
+    this.stats.recordRequest(false)
+    this.stats.recordModelCallStart(options.provider, options.model, 'primary', this.now())
+    const stream = next()
+    const iterator = stream[Symbol.asyncIterator]()
+    let completed = false
+    try {
+      while (true) {
+        const item = await iterator.next()
+        if (item.done) {
+          completed = true
+          break
+        }
+        const chunk = item.value
+        if (chunk.type === 'finish') {
+          completed = true
+          const timestamp = this.now()
+          const { reason } = chunk
+          if (reason.kind === 'error') {
+            const refused = isContentRefusal(reason.failure, settings, options.signal)
+            const status = extractHttpStatus(reason.failure)
+            this.stats.recordModelCallOutcome(options.provider, options.model, refused ? 'refusal' : 'error')
+            this.stats.recordUpstreamError({
+              kind: refused ? 'refusal' : 'other',
+              ...status === undefined ? {} : { status },
+              code: reason.failure.code,
+              message: reason.failure.message,
+              provider: options.provider,
+              model: options.model,
+              now: timestamp,
+            })
+          } else if (reason.kind === 'aborted') {
+            this.stats.recordModelCallOutcome(options.provider, options.model, 'aborted')
+          } else {
+            this.stats.recordModelCallOutcome(options.provider, options.model, 'success')
+          }
+          this.emitStatusUpdated()
+          yield chunk
+          return
+        }
+        yield chunk
+      }
+    } finally {
+      if (!completed) {
+        this.stats.recordModelCallOutcome(options.provider, options.model, 'aborted')
+        const close = iterator.return?.bind(iterator)
+        if (close !== undefined) await close()
+      }
+    }
   }
 
   private async * executeRefusalOverride(
@@ -462,6 +535,7 @@ export class LlmFailoverService extends TypertRemoteService {
         ...candidate.reasoningEffort === undefined ? {} : { reasoningEffort: candidate.reasoningEffort },
       })
     }
+    this.stats.recordModelCallStart(candidate.provider, candidate.model, 'refusal-fallback', this.now())
     const rewritten = rewriteRequestOptions(options, candidate)
     this.internalDispatches.add(rewritten)
     const stream = this.ctx.llm.stream(rewritten)
@@ -481,6 +555,22 @@ export class LlmFailoverService extends TypertRemoteService {
           const timestamp = this.now()
           const switchStatus = extractHttpStatus(override.failure)
           if (chunk.reason.kind === 'error' || chunk.reason.kind === 'aborted') {
+            if (chunk.reason.kind === 'error') {
+              const fallbackStatus = extractHttpStatus(chunk.reason.failure)
+              this.stats.recordModelCallOutcome(candidate.provider, candidate.model, 'error')
+              this.stats.recordUpstreamError({
+                kind: 'other',
+                ...fallbackStatus === undefined ? {} : { status: fallbackStatus },
+                code: chunk.reason.failure.code,
+                message: chunk.reason.failure.message,
+                provider: candidate.provider,
+                model: candidate.model,
+                now: timestamp,
+              })
+            } else {
+              this.stats.recordModelCallOutcome(candidate.provider, candidate.model, 'aborted')
+            }
+            this.stats.recordRefusalFallbackOutcome(false)
             this.pool.recordSwitch({
               timestamp,
               fromProvider: override.fromProvider,
@@ -494,7 +584,8 @@ export class LlmFailoverService extends TypertRemoteService {
               trigger: 'refusal',
             })
           } else {
-            this.refusalFallbackCount += 1
+            this.stats.recordModelCallOutcome(candidate.provider, candidate.model, 'success')
+            this.stats.recordRefusalFallbackOutcome(true)
             this.pool.recordSuccess(candidate.key, timestamp)
             if (override.rewindRoundRobin !== undefined && override.rewindRoundRobin > 0) {
               this.pool.rewindCursor(override.rewindRoundRobin)
@@ -520,6 +611,8 @@ export class LlmFailoverService extends TypertRemoteService {
       }
     } finally {
       if (!completed) {
+        this.stats.recordModelCallOutcome(candidate.provider, candidate.model, 'aborted')
+        this.stats.recordRefusalFallbackOutcome(false)
         const close = iterator.return?.bind(iterator)
         if (close !== undefined) await close()
       }
@@ -533,6 +626,12 @@ export class LlmFailoverService extends TypertRemoteService {
     settings: FailoverSettings,
     poolSize: number,
   ): AsyncGenerator<StreamChunk> {
+    const firstCandidate = candidates[0]
+    const roundRobinRotated = settings.strategy === 'round-robin'
+      && firstCandidate !== undefined
+      && (firstCandidate.provider !== options.provider || firstCandidate.model !== options.model)
+    this.stats.recordRequest(roundRobinRotated)
+
     let pendingSwitchFrom: {
       readonly provider: string
       readonly model: string
@@ -553,6 +652,12 @@ export class LlmFailoverService extends TypertRemoteService {
           ...effort === undefined ? {} : { reasoningEffort: effort },
         })
       }
+      this.stats.recordModelCallStart(
+        candidate.provider,
+        candidate.model,
+        index === 0 ? 'primary' : 'failover',
+        this.now(),
+      )
       let stream: AsyncIterable<StreamChunk>
       if (candidate.useNext) {
         stream = next()
@@ -583,6 +688,21 @@ export class LlmFailoverService extends TypertRemoteService {
                 && isContentRefusal(reason.failure, settings, options.signal)
                 && !isSameRoute(candidate, settings.refusalFallback)
               if (matchedRefusal) {
+                const timestamp = this.now()
+                const status = extractHttpStatus(reason.failure)
+                this.stats.recordModelCallOutcome(candidate.provider, candidate.model, 'refusal')
+                this.stats.recordUpstreamError({
+                  kind: 'refusal',
+                  ...status === undefined ? {} : { status },
+                  code: reason.failure.code,
+                  message: reason.failure.message,
+                  provider: candidate.provider,
+                  model: candidate.model,
+                  now: timestamp,
+                })
+                if (pendingSwitchFrom !== undefined) {
+                  this.stats.recordFailoverSwitchOutcome(false)
+                }
                 if (!emittedOutput) {
                   this.ctx.logger.warn(
                     'llm-failover: %s/%s refused (%s); invoking one-shot fallback %s/%s',
@@ -602,13 +722,32 @@ export class LlmFailoverService extends TypertRemoteService {
                   })
                   return
                 }
+                this.emitStatusUpdated()
                 yield sanitizeSwitchedFinish(chunk, switchedRoute)
                 return
               }
 
               const failed = reason.kind === 'error' && shouldFailover(reason.failure, settings, options.signal)
+              const timestamp = this.now()
+              if (reason.kind === 'error') {
+                const status = extractHttpStatus(reason.failure)
+                this.stats.recordModelCallOutcome(candidate.provider, candidate.model, 'error')
+                this.stats.recordUpstreamError({
+                  kind: failed ? 'failover' : 'other',
+                  ...status === undefined ? {} : { status },
+                  code: reason.failure.code,
+                  message: reason.failure.message,
+                  provider: candidate.provider,
+                  model: candidate.model,
+                  now: timestamp,
+                })
+              } else {
+                this.stats.recordModelCallOutcome(candidate.provider, candidate.model, 'aborted')
+              }
+              if (pendingSwitchFrom !== undefined) {
+                this.stats.recordFailoverSwitchOutcome(false)
+              }
               if (failed) {
-                const timestamp = this.now()
                 this.pool.recordFailure(candidate.key, reason.failure, settings, timestamp)
                 if (pendingSwitchFrom !== undefined) {
                   const switchStatus = extractHttpStatus(pendingSwitchFrom.failure)
@@ -644,14 +783,18 @@ export class LlmFailoverService extends TypertRemoteService {
                   retryNextCandidate = true
                   break
                 }
+              } else {
+                this.emitStatusUpdated()
               }
               yield sanitizeSwitchedFinish(chunk, switchedRoute)
               return
             }
 
             const timestamp = this.now()
+            this.stats.recordModelCallOutcome(candidate.provider, candidate.model, 'success')
             this.pool.recordSuccess(candidate.key, timestamp)
             if (pendingSwitchFrom !== undefined) {
+              this.stats.recordFailoverSwitchOutcome(true)
               const switchStatus = extractHttpStatus(pendingSwitchFrom.failure)
               this.pool.recordSwitch({
                 timestamp,
@@ -676,6 +819,10 @@ export class LlmFailoverService extends TypertRemoteService {
         }
       } finally {
         if (!completed) {
+          this.stats.recordModelCallOutcome(candidate.provider, candidate.model, 'aborted')
+          if (pendingSwitchFrom !== undefined) {
+            this.stats.recordFailoverSwitchOutcome(false)
+          }
           const close = iterator.return?.bind(iterator)
           if (close !== undefined) await close()
         }
@@ -700,7 +847,8 @@ export class LlmFailoverService extends TypertRemoteService {
       maxTargets: settings.maxTargets,
       activeCursor: this.pool.activeCursor,
       refusalFallback: settings.refusalFallback,
-      refusalFallbackCount: this.refusalFallbackCount,
+      refusalFallbackCount: this.stats.successfulRefusalFallbacks,
+      stats: this.stats.snapshot(),
       targets: this.pool.snapshotTargets(settings, now),
       recentEvents: this.pool.snapshotEvents(),
       upstreamCache: this.puller.getCache(),
@@ -745,6 +893,19 @@ export class LlmFailoverService extends TypertRemoteService {
   resetHealth(targetId?: string): FailoverRuntimeStatus {
     const settings = snapshotConfig(this.config)
     this.pool.resetHealth(settings.targets, targetId)
+    this.emitStatusUpdated()
+    return this.getStatus()
+  }
+
+  /**
+   * Clear cumulative failover statistics, model call breakdowns, error-reason
+   * buckets, and recent transition logs without clearing active cooldowns.
+   * @returns updated runtime status snapshot.
+   */
+  @Remote
+  resetStats(): FailoverRuntimeStatus {
+    this.stats.reset(this.now())
+    this.pool.clearEvents()
     this.emitStatusUpdated()
     return this.getStatus()
   }

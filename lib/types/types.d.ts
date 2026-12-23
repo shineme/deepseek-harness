@@ -175,6 +175,81 @@ export interface FailoverSwitchEvent {
     /** Whether this transition came from error failover or one-shot refusal fallback. */
     readonly trigger?: FailoverSwitchTrigger;
 }
+/** Classification of a recorded upstream error reason. */
+export type UpstreamErrorKind = 'failover' | 'refusal' | 'other';
+/** Per-model invocation and outcome statistics tracked since startup or last reset. */
+export interface ModelCallStats {
+    /** Provider route id. */
+    readonly provider: string;
+    /** Model id invoked on that provider. */
+    readonly model: string;
+    /** Total stream invocations initiated for this provider/model pair. */
+    readonly totalCalls: number;
+    /** Streams completing with a non-error, non-aborted finish reason. */
+    readonly successCalls: number;
+    /** Streams failing with a non-refusal upstream error. */
+    readonly errorCalls: number;
+    /** Streams failing with a content safety / moderation refusal. */
+    readonly refusalCalls: number;
+    /** Streams aborted before completing. */
+    readonly abortedCalls: number;
+    /** Invocations routed to this model as a failover switch target. */
+    readonly failoverInCount: number;
+    /** Invocations routed to this model as a one-shot refusal fallback target. */
+    readonly refusalFallbackInCount: number;
+    /** Epoch milliseconds when this model was last invoked, or `null` if never recorded. */
+    readonly lastCalledAt: number | null;
+}
+/** Aggregated upstream error reason grouped by category, HTTP status, and error code. */
+export interface UpstreamErrorReasonStats {
+    /** Stable grouping key (`${kind}:${status ?? 'none'}:${code}`). */
+    readonly key: string;
+    /** Whether the error triggered failover, refusal fallback, or neither. */
+    readonly kind: UpstreamErrorKind;
+    /** HTTP status code extracted from the failure, when available. */
+    readonly status?: number;
+    /** Machine-readable failure code from the adapter or upstream. */
+    readonly code: string;
+    /** Normalized, truncated diagnostic message from the latest occurrence. */
+    readonly sampleMessage: string;
+    /** Number of occurrences recorded since startup or last reset. */
+    readonly count: number;
+    /** Epoch milliseconds of the latest occurrence. */
+    readonly lastSeenAt: number;
+    /** Route (`provider/model`) where the latest occurrence happened. */
+    readonly lastRoute: string;
+}
+/** Cumulative failover, rotation, error-reason, model-call, and refusal statistics. */
+export interface FailoverStatistics {
+    /** Epoch milliseconds when statistics collection started or was last reset. */
+    readonly startedAt: number;
+    /** Total logical streaming requests observed while the middleware was enabled. */
+    readonly totalRequests: number;
+    /** Total upstream model stream invocations across primary, failover, and refusal-fallback calls. */
+    readonly totalModelCalls: number;
+    /** Total model invocations that completed successfully. */
+    readonly totalSuccessCalls: number;
+    /** Total model invocations that failed with an error or content refusal. */
+    readonly totalUpstreamErrors: number;
+    /** Total failover switches initiated to a secondary target after an upstream error. */
+    readonly totalFailoverSwitches: number;
+    /** Failover switch attempts that completed successfully. */
+    readonly successfulFailoverSwitches: number;
+    /** Failover switch attempts that failed, refused, or aborted. */
+    readonly failedFailoverSwitches: number;
+    /** Total requests where round-robin rotated away from the originally requested route. */
+    readonly totalRoundRobinRotations: number;
+    /** Total one-shot refusal fallback invocations initiated after a content refusal. */
+    readonly totalRefusalFallbacks: number;
+    /** One-shot refusal fallback invocations that completed successfully. */
+    readonly successfulRefusalFallbacks: number;
+    /** One-shot refusal fallback invocations that failed or aborted. */
+    readonly failedRefusalFallbacks: number;
+    /** Per-model invocation breakdown sorted by total calls descending. */
+    readonly modelCalls: readonly ModelCallStats[];
+    /** Aggregated upstream error reasons sorted by occurrence count descending. */
+    readonly errorReasons: readonly UpstreamErrorReasonStats[];
+}
 /** Combined runtime status returned by the `llmFailover` Remote namespace. */
 export interface FailoverRuntimeStatus {
     /** Whether failover middleware is currently enabled. */
@@ -189,6 +264,8 @@ export interface FailoverRuntimeStatus {
     readonly refusalFallback: RefusalFallbackSettings;
     /** Total successful one-shot refusal fallback invocations since service startup. */
     readonly refusalFallbackCount: number;
+    /** Cumulative runtime usage, rotation, error-reason, and refusal statistics. */
+    readonly stats: FailoverStatistics;
     /** Health projection for every configured target slot in order. */
     readonly targets: readonly FailoverTargetHealth[];
     /** Most recent failover transitions (newest first, capped). */
