@@ -27,15 +27,17 @@ A standalone DeepSeek Harness plugin bundle providing multi-LLM / multi-model fa
 5. **内容审查 / 道德审查拒绝临时回退 (`refusalFallback`)**
    - 自动识别 `CONTENT_REFUSED`、HTTP `451`、DeepSeek `Content Exists Risk`、OpenAI/Azure/Anthropic `content_filter` / `content_policy_violation` / `refused to answer`、Gemini `PROHIBITED_CONTENT` / `SAFETY` / `BLOCKLIST` / `RECITATION`、DashScope `data_inspection_failed`、常见中文审查/风控提示词，以及用户自定义的 `customKeywords`。
    - **输出前拒绝**：直接在 `llm/stream` 拦截并单次调用配置的替代模型（即使 `targets` 为空也生效）。
-   - **流式中途拒绝**（如 DeepSeek Messages 输出部分内容后以 `refusal` 结束）：通过 `agent/request-finish` 让 `agent-loop` 撤回部分内容至 `assistant/attempt`，随后单次重试至替代模型（每步最多一次防死循环）。
+   - **流式中途拒绝**（如 DeepSeek Messages 输出部分内容后以 `refusal` 结束）：同时兼容 `agent/request-finish`（DSH `0.3.0-rc.5+` / `0.4.0+`）与 `agent/request-error`（DSH `0.3.0-rc.4`），让 `agent-loop` 撤回部分内容至 `assistant/attempt`，随后单次重试至替代模型（每步最多一次防死循环）。
    - **成功后返回原模型继续**：不冷却原模型、不修改会话选中的默认模型、自动剥离跨模型 `replayState`，并在 `round-robin` 模式下回退游标，确保下一次请求回到原模型。
 
 6. **独立可视化配置面板**
-   - 同时挂载在 **设置 → LLM 轮询** 与 **插件** 页面（支持 `en`、`zh`、`ja`、`es`、`fr`、`de`、`ru`、`pt` 8 种语言）。
+   - 同时挂载在 **设置 → LLM 轮询**、**插件** 页面及 `dsh-llm-failover` 组合包详情页（支持 `en`、`zh`、`ja`、`es`、`fr`、`de`、`ru`、`pt` 8 种语言）。
    - 展示活跃/待命/禁用状态、冷却倒计时、拒绝回退次数、上游缓存状态与最近切换日志。
    - 内置预构建 `lib/` 产物（`lib/index.js`、`lib/client.js`、`lib/typert.host.js`、`lib/typert.remote-client.js`），无需在用户机器上执行构建脚本。
 
 ## 安装方式 / Installation
+
+兼容范围：`engines.dsh: ">=0.3.0-0 <1.0.0"`（兼容 `0.3.0-rc.4`、`0.3.0-rc.5`、`0.3.0` 及 `0.4.0-alpha.*` 等版本）。
 
 在已安装 `dsh` CLI 的环境中执行：
 

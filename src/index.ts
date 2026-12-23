@@ -47,10 +47,37 @@ export { buildListingUrl, parseUpstreamModelsPayload, UpstreamModelPuller } from
 export type { UpstreamPullerOptions } from './upstream-puller.ts'
 export type * from './types.ts'
 
+interface StreamRoute {
+  readonly provider: string
+  readonly model: string
+  readonly reasoningEffort?: string
+}
+
+/** Legacy DSH <=0.3.0-rc.4 `agent/request-error` payload shape. */
+interface LegacyAgentRequestErrorPayload {
+  readonly agent: {
+    readonly session: { readonly id: string }
+    readonly model: { current(): StreamRoute | undefined }
+  }
+  readonly turn: number
+  readonly step: number
+  readonly provider: string
+  readonly failure: LlmFailure
+  readonly retryPolicy: unknown
+  readonly signal: AbortSignal
+}
+
 declare module '@deepseek-ai/cordis' {
   interface Context {
     /** Failover polling status, health reset, and upstream model discovery service. */
     llmFailover: LlmFailoverService
+  }
+  interface Events {
+    /** Legacy DSH <=0.3.0-rc.4 request-error waterfall replaced by `agent/request-finish` in 0.3.0-rc.5. */
+    'agent/request-error'(
+      payload: LegacyAgentRequestErrorPayload,
+      next: () => Promise<RequestFinishAction>,
+    ): Promise<RequestFinishAction>
   }
 }
 
@@ -170,6 +197,7 @@ export class LlmFailoverService extends TypertRemoteService {
   private readonly pullDebounceMs: number
   private readonly internalDispatches = new WeakSet<GenerateOptions>()
   private readonly pendingMidStreamRefusal = new WeakMap<AbortSignal, PendingRefusalOverride>()
+  private readonly lastStreamRouteBySignal = new WeakMap<AbortSignal, StreamRoute>()
   private readonly midStreamRefusalRetriedSteps = new Set<string>()
   private refusalFallbackCount = 0
   private refreshTimer: ReturnType<typeof setInterval> | undefined
@@ -208,7 +236,14 @@ export class LlmFailoverService extends TypertRemoteService {
         'agent/request-finish',
         (payload, next) => this.handleAgentRequestFinish(payload, next),
       )
-      child.effect(() => () => { disposeRequestFinish() }, 'llm-failover: mid-stream refusal hook')
+      const disposeLegacyRequestError = child.on(
+        'agent/request-error',
+        (payload, next) => this.handleLegacyAgentRequestError(payload, next),
+      )
+      child.effect(() => () => {
+        disposeRequestFinish()
+        disposeLegacyRequestError()
+      }, 'llm-failover: mid-stream refusal hook')
     })
 
     const disposeStream = ctx.on('llm/stream', (options, next) => this.handleStream(options, next))
@@ -297,17 +332,23 @@ export class LlmFailoverService extends TypertRemoteService {
     })
   }
 
-  private handleAgentRequestFinish(
-    payload: RequestFinishPayload,
+  private handleMidStreamRefusalFailure(
+    params: {
+      readonly sessionId: string
+      readonly turn: number
+      readonly step: number
+      readonly route: StreamRoute
+      readonly failure: LlmFailure
+      readonly signal: AbortSignal
+    },
     next: () => Promise<RequestFinishAction>,
   ): Promise<RequestFinishAction> {
-    if (payload.reason.kind !== 'error') return next()
     const settings = snapshotConfig(this.config)
     if (!settings.enabled || !hasRefusalFallback(settings)) return next()
-    if (!isContentRefusal(payload.reason.failure, settings, payload.signal)) return next()
-    if (isSameRoute(payload.config, settings.refusalFallback)) return next()
+    if (!isContentRefusal(params.failure, settings, params.signal)) return next()
+    if (isSameRoute(params.route, settings.refusalFallback)) return next()
 
-    const stepKey = `${payload.agent.session.id}:${String(payload.turn)}:${String(payload.step)}`
+    const stepKey = `${params.sessionId}:${String(params.turn)}:${String(params.step)}`
     if (this.midStreamRefusalRetriedSteps.has(stepKey)) return next()
     if (this.midStreamRefusalRetriedSteps.size >= MAX_RETRIED_REFUSAL_STEPS) {
       const oldest = this.midStreamRefusalRetriedSteps.values().next()
@@ -315,21 +356,59 @@ export class LlmFailoverService extends TypertRemoteService {
     }
     this.midStreamRefusalRetriedSteps.add(stepKey)
 
-    this.pendingMidStreamRefusal.set(payload.signal, {
-      fromProvider: payload.config.provider,
-      fromModel: payload.config.model,
-      failure: payload.reason.failure,
+    this.pendingMidStreamRefusal.set(params.signal, {
+      fromProvider: params.route.provider,
+      fromModel: params.route.model,
+      failure: params.failure,
       fallback: settings.refusalFallback,
     })
     this.ctx.logger.warn(
       'llm-failover: mid-stream refusal on %s/%s (%s); retrying step once via %s/%s',
-      payload.config.provider,
-      payload.config.model,
-      payload.reason.failure.code,
+      params.route.provider,
+      params.route.model,
+      params.failure.code,
       settings.refusalFallback.provider,
       settings.refusalFallback.model,
     )
     return Promise.resolve({ kind: 'retry' })
+  }
+
+  private handleAgentRequestFinish(
+    payload: RequestFinishPayload,
+    next: () => Promise<RequestFinishAction>,
+  ): Promise<RequestFinishAction> {
+    if (payload.reason.kind !== 'error') return next()
+    return this.handleMidStreamRefusalFailure({
+      sessionId: payload.agent.session.id,
+      turn: payload.turn,
+      step: payload.step,
+      route: payload.config,
+      failure: payload.reason.failure,
+      signal: payload.signal,
+    }, next)
+  }
+
+  private handleLegacyAgentRequestError(
+    payload: LegacyAgentRequestErrorPayload,
+    next: () => Promise<RequestFinishAction>,
+  ): Promise<RequestFinishAction> {
+    const recorded = this.lastStreamRouteBySignal.get(payload.signal)
+    const current = recorded === undefined ? payload.agent.model.current() : undefined
+    const route: StreamRoute = recorded ?? (current !== undefined
+      ? {
+        provider: current.provider,
+        model: current.model,
+        ...current.reasoningEffort === undefined ? {} : { reasoningEffort: current.reasoningEffort },
+      }
+      : { provider: payload.provider, model: '' })
+    return this.handleMidStreamRefusalFailure({
+      sessionId: payload.agent.session.id,
+      turn: payload.turn,
+      step: payload.step,
+      route,
+      failure: payload.failure,
+      signal: payload.signal,
+    }, next)
   }
 
   private handleStream(
@@ -349,6 +428,11 @@ export class LlmFailoverService extends TypertRemoteService {
         this.pendingMidStreamRefusal.delete(options.signal)
         return this.executeRefusalOverride(options, override)
       }
+      this.lastStreamRouteBySignal.set(options.signal, {
+        provider: options.provider,
+        model: options.model,
+        ...options.reasoningEffort === undefined ? {} : { reasoningEffort: options.reasoningEffort },
+      })
     }
     const candidates = this.pool.buildAttemptPlan(options, settings, this.now())
     if (candidates.length === 0) {
@@ -371,6 +455,13 @@ export class LlmFailoverService extends TypertRemoteService {
     override: PendingRefusalOverride,
   ): AsyncGenerator<StreamChunk> {
     const candidate = buildRefusalCandidate(override.fallback)
+    if (options.signal !== undefined) {
+      this.lastStreamRouteBySignal.set(options.signal, {
+        provider: candidate.provider,
+        model: candidate.model,
+        ...candidate.reasoningEffort === undefined ? {} : { reasoningEffort: candidate.reasoningEffort },
+      })
+    }
     const rewritten = rewriteRequestOptions(options, candidate)
     this.internalDispatches.add(rewritten)
     const stream = this.ctx.llm.stream(rewritten)
@@ -454,6 +545,14 @@ export class LlmFailoverService extends TypertRemoteService {
       const nextCandidate = candidates[index + 1]
       const hasNext = nextCandidate !== undefined
       const switchedRoute = candidate.provider !== options.provider || candidate.model !== options.model
+      if (options.signal !== undefined) {
+        const effort = candidate.useNext ? options.reasoningEffort : candidate.reasoningEffort
+        this.lastStreamRouteBySignal.set(options.signal, {
+          provider: candidate.provider,
+          model: candidate.model,
+          ...effort === undefined ? {} : { reasoningEffort: effort },
+        })
+      }
       let stream: AsyncIterable<StreamChunk>
       if (candidate.useNext) {
         stream = next()

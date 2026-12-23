@@ -67,8 +67,10 @@ const STATUS_POLL_INTERVAL_MS = 10_000
  */
 export async function apply(ctx: ClientContext): Promise<() => Promise<void>> {
   const unmountRemote = await ctx.remote.$mount(llmFailoverRemote)
+  // Use dot-separated `remote.<ns>` keys because DSH 0.3.0-rc.* resolves them
+  // natively and DSH 0.4.0+ normalizes `.` to `:` via Cordis patch P19.
   const ui = ctx.inject(
-    ['slots', 'locale', 'remote', 'remote:llm', 'remote:models', 'remote:llmFailover', 'configForms'],
+    ['slots', 'locale', 'remote', 'remote.llm', 'remote.models', 'remote.llmFailover', 'configForms'],
     (child) => {
       child.effect(
         () => child.locale.register(NS, { zh, en, ja, es, fr, de, ru, pt }),
@@ -112,9 +114,16 @@ export async function apply(ctx: ClientContext): Promise<() => Promise<void>> {
             locale: NS,
             inject: () => controller.inject(),
           }, LlmFailoverPluginItem))
+          const disposeBundleConfig = child.slots.inject('plugins.bundle.config', () => child.slots.register({
+            name: 'plugins.bundle.config',
+            key: 'dsh-llm-failover',
+            locale: NS,
+            inject: () => controller.inject(),
+          }, LlmFailoverPluginItem))
           return () => {
             disposeSettings()
             disposePlugin()
+            disposeBundleConfig()
           }
         }),
         'dsh-llm-failover: slots',

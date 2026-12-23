@@ -1,6 +1,6 @@
 {
   "name": "dsh-llm-failover",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "DeepSeek Harness plugin: multi-LLM/multi-model failover polling, content refusal fallback, and automatic upstream model discovery",
   "license": "MIT",
   "type": "module",
@@ -9,7 +9,7 @@
     "url": "git+https://github.com/shineme/deepseek-harness.git"
   },
   "engines": {
-    "dsh": ">=0.3.0 <1.0.0"
+    "dsh": ">=0.3.0-0 <1.0.0"
   },
   "main": "lib/index.js",
   "types": "lib/types/index.d.ts",

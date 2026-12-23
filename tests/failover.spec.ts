@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { Context, type Volatile } from '@deepseek-ai/cordis'
+import AgentRegistry from '@deepseek-ai/dsh-agent'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import LlmRuntime, {
   createUserMessage,
@@ -10,6 +11,9 @@ import LlmRuntime, {
   type ReasoningEffortId,
   type StreamChunk,
 } from '@deepseek-ai/dsh-llm'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
+import SessionStore from '@deepseek-ai/dsh-session-store'
 import {
   DEFAULT_TRIGGER_CODES,
   DEFAULT_TRIGGER_STATUSES,
@@ -618,5 +622,78 @@ describe('LlmFailoverService', () => {
       toProvider: 'safe',
       toModel: 'safe-m',
     })
+  })
+
+  it('handles legacy DSH 0.3.0-rc.4 agent/request-error mid-stream refusals once per step and returns to original model', async () => {
+    const controls = makeConfig({
+      targets: [],
+      refusalFallback: {
+        enabled: true,
+        provider: 'safe',
+        model: 'safe-m',
+        customKeywords: [],
+      },
+    })
+    const ctx = new Context()
+    activeContexts.push(ctx)
+    await ctx.plugin(LlmRuntime)
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.plugin(AgentRegistry)
+    class TestFailover extends LlmFailoverService {
+      constructor(inner: Context) {
+        super(inner, controls.config, { autoPullOnStart: false })
+      }
+    }
+    await ctx.plugin(TestFailover)
+    await new Promise((resolve) => { setTimeout(resolve, 0) })
+
+    const primary = new RoutingAdapter()
+    const safe = new RoutingAdapter()
+    primary.queue(
+      'm1',
+      async function* () {
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        yield { type: 'text-delta', index: 0, text: 'partial' }
+        yield { type: 'finish', reason: { kind: 'error', failure: { code: 'CONTENT_REFUSED', message: 'refused mid-stream' } } }
+      },
+      okText('back on primary'),
+    )
+    safe.queue('safe-m', okText('recovered via legacy event'))
+    ctx.llm.registerAdapter(['primary'], primary)
+    ctx.llm.registerAdapter(['safe'], safe)
+
+    const controller = new AbortController()
+    const first = await collect(ctx.llm.stream({ ...baseRequest('primary', 'm1'), signal: controller.signal }))
+    expect(first.at(-1)).toMatchObject({ type: 'finish', reason: { kind: 'error', failure: { code: 'CONTENT_REFUSED' } } })
+
+    const legacyPayload = {
+      agent: {
+        session: { id: 'legacy-rc4-session' },
+        model: { current: () => ({ provider: 'primary', model: 'm1' }) },
+      },
+      turn: 1,
+      step: 1,
+      provider: 'primary',
+      failure: { code: 'CONTENT_REFUSED', message: 'refused mid-stream' },
+      retryPolicy: undefined,
+      signal: controller.signal,
+    }
+    const action = await ctx.waterfall('agent/request-error', legacyPayload, () => Promise.resolve(undefined))
+    expect(action).toEqual({ kind: 'retry' })
+
+    // Second legacy error for the same step must not retry again.
+    const secondAction = await ctx.waterfall('agent/request-error', legacyPayload, () => Promise.resolve(undefined))
+    expect(secondAction).toBeUndefined()
+
+    // Retried stream on the same signal routes to refusalFallback.
+    const retried = await collect(ctx.llm.stream({ ...baseRequest('primary', 'm1'), signal: controller.signal }))
+    expect(retried.some(c => c.type === 'text-delta' && c.text === 'recovered via legacy event')).toBe(true)
+
+    // Subsequent request returns to the original model.
+    const nextTurn = await collect(ctx.llm.stream(baseRequest('primary', 'm1')))
+    expect(nextTurn.some(c => c.type === 'text-delta' && c.text === 'back on primary')).toBe(true)
+    expect(ctx.llmFailover.getStatus().refusalFallbackCount).toBe(1)
   })
 })

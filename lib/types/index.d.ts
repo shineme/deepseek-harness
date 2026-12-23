@@ -6,6 +6,8 @@
  * @module @deepseek-ai/dsh-llm-failover
  */
 import { Service, type Context } from '@deepseek-ai/cordis';
+import type { RequestFinishAction } from '@deepseek-ai/dsh-agent';
+import type { LlmFailure } from '@deepseek-ai/dsh-llm';
 import { TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol';
 import { Config } from './config.ts';
 import type { AdoptUpstreamModelResult, FailoverRuntimeStatus, ProviderUpstreamModelsSnapshot, PulledUpstreamModel } from './types.ts';
@@ -17,10 +19,36 @@ export type { AttemptCandidate } from './pool.ts';
 export { buildListingUrl, parseUpstreamModelsPayload, UpstreamModelPuller } from './upstream-puller.ts';
 export type { UpstreamPullerOptions } from './upstream-puller.ts';
 export type * from './types.ts';
+interface StreamRoute {
+    readonly provider: string;
+    readonly model: string;
+    readonly reasoningEffort?: string;
+}
+/** Legacy DSH <=0.3.0-rc.4 `agent/request-error` payload shape. */
+interface LegacyAgentRequestErrorPayload {
+    readonly agent: {
+        readonly session: {
+            readonly id: string;
+        };
+        readonly model: {
+            current(): StreamRoute | undefined;
+        };
+    };
+    readonly turn: number;
+    readonly step: number;
+    readonly provider: string;
+    readonly failure: LlmFailure;
+    readonly retryPolicy: unknown;
+    readonly signal: AbortSignal;
+}
 declare module '@deepseek-ai/cordis' {
     interface Context {
         /** Failover polling status, health reset, and upstream model discovery service. */
         llmFailover: LlmFailoverService;
+    }
+    interface Events {
+        /** Legacy DSH <=0.3.0-rc.4 request-error waterfall replaced by `agent/request-finish` in 0.3.0-rc.5. */
+        'agent/request-error'(payload: LegacyAgentRequestErrorPayload, next: () => Promise<RequestFinishAction>): Promise<RequestFinishAction>;
     }
 }
 /** Non-serializable hooks used to make timing and transport deterministic in tests. */
@@ -126,6 +154,7 @@ export declare class LlmFailoverService extends TypertRemoteService {
     private readonly pullDebounceMs;
     private readonly internalDispatches;
     private readonly pendingMidStreamRefusal;
+    private readonly lastStreamRouteBySignal;
     private readonly midStreamRefusalRetriedSteps;
     private refusalFallbackCount;
     private refreshTimer;
@@ -143,7 +172,9 @@ export declare class LlmFailoverService extends TypertRemoteService {
     private syncRefreshTimer;
     private scheduleDebouncedPull;
     private triggerBackgroundPull;
+    private handleMidStreamRefusalFailure;
     private handleAgentRequestFinish;
+    private handleLegacyAgentRequestError;
     private handleStream;
     private executeRefusalOverride;
     private executeWithFailover;
