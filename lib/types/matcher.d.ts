@@ -36,4 +36,12 @@ export declare function hasRefusalFallback(settings: FailoverSettings): boolean;
  * @returns `true` when the failure indicates a moderation refusal.
  */
 export declare function isContentRefusal(failure: LlmFailure, settings: FailoverSettings, signal?: AbortSignal): boolean;
+/**
+ * Decide whether a failure indicates that the request exceeded the model's
+ * context window or failed model-switch compaction due to context size.
+ * @param failure - normalized failure facts from a stream or pre-step hook.
+ * @param signal - optional caller cancellation signal.
+ * @returns `true` when the failure is a context-window overflow.
+ */
+export declare function isContextWindowExceeded(failure: LlmFailure, signal?: AbortSignal): boolean;
 //# sourceMappingURL=matcher.d.ts.map

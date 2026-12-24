@@ -8,15 +8,27 @@
 
 import { Service, type Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/cordis-plugin-loader'
-import type { RequestFinishAction, RequestFinishPayload } from '@deepseek-ai/dsh-agent'
+import type {
+  Agent,
+  ModelSelection,
+  PreStepDecision,
+  RequestFinishAction,
+  RequestFinishPayload,
+} from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-credentials'
 import type {} from '@deepseek-ai/dsh-credentials/types'
-import type { GenerateOptions, LlmFailure, StreamChunk } from '@deepseek-ai/dsh-llm'
+import type { GenerateOptions, LlmFailure, StreamChunk, UserMessage } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-settings'
 import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import { Config, snapshotConfig } from './config.ts'
-import { extractHttpStatus, hasRefusalFallback, isContentRefusal, shouldFailover } from './matcher.ts'
+import {
+  extractHttpStatus,
+  hasRefusalFallback,
+  isContentRefusal,
+  isContextWindowExceeded,
+  shouldFailover,
+} from './matcher.ts'
 import { activePoolOf, FailoverPool, targetKeyOf, type AttemptCandidate } from './pool.ts'
 import { FailoverStatsTracker } from './stats.ts'
 import { UpstreamModelPuller } from './upstream-puller.ts'
@@ -41,7 +53,13 @@ export {
   snapshotConfig,
 } from './config.ts'
 export type { FailoverTargetConfig, RefusalFallbackConfig } from './config.ts'
-export { extractHttpStatus, hasRefusalFallback, isContentRefusal, shouldFailover } from './matcher.ts'
+export {
+  extractHttpStatus,
+  hasRefusalFallback,
+  isContentRefusal,
+  isContextWindowExceeded,
+  shouldFailover,
+} from './matcher.ts'
 export { activePoolOf, effectiveCooldownMs, FailoverPool, MAX_RECENT_EVENTS, targetKeyOf } from './pool.ts'
 export type { AttemptCandidate } from './pool.ts'
 export {
@@ -109,9 +127,30 @@ interface PendingRefusalOverride {
   readonly rewindRoundRobin?: number
 }
 
+interface PendingContextOverride {
+  readonly fromProvider: string
+  readonly fromModel: string
+  readonly failure: LlmFailure
+  readonly candidate: AttemptCandidate
+}
+
+interface OptionalToolResultPruner {
+  pruneSession?(session: unknown): unknown
+}
+
+interface OptionalCompactionEngine {
+  compactIfNeeded?(agent: unknown, trigger: 'pressure' | 'context-overflow', signal: AbortSignal): Promise<unknown>
+}
+
+interface OptionalTokenMeter {
+  measure?(session: unknown, header?: unknown): { readonly totalTokens: number }
+}
+
 const DEFAULT_PULL_DEBOUNCE_MS = 500
 const MAX_RETRIED_REFUSAL_STEPS = 200
 const SESSION_REFUSAL_TTL_MS = 30_000
+const DEFAULT_COMPACTION_HEADROOM_TOKENS = 65_536
+const DEFAULT_COMPACTION_THRESHOLD_RATIO = 0.8
 
 /**
  * Determine whether a chunk carries non-empty visible/tool output that cannot
@@ -270,6 +309,8 @@ export class LlmFailoverService extends TypertRemoteService {
   private readonly internalDispatches = new WeakSet<GenerateOptions>()
   private readonly pendingMidStreamRefusal = new WeakMap<AbortSignal, PendingRefusalOverride>()
   private readonly pendingMidStreamRefusalBySession = new Map<string, { readonly override: PendingRefusalOverride; readonly expiresAt: number }>()
+  private readonly pendingContextFallback = new WeakMap<AbortSignal, PendingContextOverride>()
+  private readonly pendingContextFallbackBySession = new Map<string, { readonly override: PendingContextOverride; readonly expiresAt: number }>()
   private readonly lastStreamRouteBySignal = new WeakMap<AbortSignal, StreamRoute>()
   private readonly midStreamRefusalRetriedSteps = new Set<string>()
   private refreshTimer: ReturnType<typeof setInterval> | undefined
@@ -305,6 +346,11 @@ export class LlmFailoverService extends TypertRemoteService {
       child.effect(() => child.settings.configure({ auto: false }, ctx.fiber), 'llm-failover: settings policy')
     })
     ctx.inject(['agents'], (child) => {
+      const disposePreStep = child.on(
+        'agent/pre-step',
+        (payload, next) => this.handleAgentPreStep(payload, next),
+        true,
+      )
       const disposeRequestFinish = child.on(
         'agent/request-finish',
         (payload, next) => this.handleAgentRequestFinish(payload, next),
@@ -314,9 +360,10 @@ export class LlmFailoverService extends TypertRemoteService {
         (payload, next) => this.handleLegacyAgentRequestError(payload, next),
       )
       child.effect(() => () => {
+        disposePreStep()
         disposeRequestFinish()
         disposeLegacyRequestError()
-      }, 'llm-failover: mid-stream refusal hook')
+      }, 'llm-failover: agent step and refusal hooks')
     })
 
     const disposeStream = ctx.on('llm/stream', (options, next) => this.handleStream(options, next))
@@ -498,6 +545,311 @@ export class LlmFailoverService extends TypertRemoteService {
     }, next)
   }
 
+  private async resolveContextWindow(provider: string, model: string, signal?: AbortSignal): Promise<number | undefined> {
+    try {
+      const info = await this.ctx.llm.resolveModelInfo(provider, model, signal)
+      const windowSize = info.context?.contextWindow
+      if (typeof windowSize === 'number' && Number.isFinite(windowSize) && windowSize > 0) {
+        return windowSize
+      }
+    } catch {
+      // Fall through to upstream cache lookup.
+    }
+    const cached = this.puller.getCache()[provider]?.models.find(item => item.id === model)?.contextWindow
+    return typeof cached === 'number' && Number.isFinite(cached) && cached > 0 ? cached : undefined
+  }
+
+  private async findLargerContextFallback(
+    current: Readonly<ModelSelection>,
+    settings: FailoverSettings,
+    requiredTokens: number | undefined,
+    currentWindow: number | undefined,
+    signal: AbortSignal,
+  ): Promise<AttemptCandidate | undefined> {
+    const now = this.now()
+    const poolTargets = activePoolOf(settings)
+    const candidates: AttemptCandidate[] = []
+    const seen = new Set<string>()
+    const addCandidate = (provider: string, model: string, reasoningEffort?: string, targetId?: string): void => {
+      if (provider.length === 0 || model.length === 0) return
+      if (provider === current.provider && model === current.model) return
+      const key = targetKeyOf(provider, model, reasoningEffort)
+      if (seen.has(key) || this.pool.isCoolingDown(key, now)) return
+      seen.add(key)
+      candidates.push({
+        key,
+        provider,
+        model,
+        ...reasoningEffort === undefined ? {} : { reasoningEffort },
+        ...targetId === undefined ? {} : { targetId },
+        useNext: false,
+      })
+    }
+
+    for (const target of poolTargets) {
+      addCandidate(target.provider, target.model, target.reasoningEffort, target.id)
+    }
+    if (hasRefusalFallback(settings)) {
+      addCandidate(
+        settings.refusalFallback.provider,
+        settings.refusalFallback.model,
+        settings.refusalFallback.reasoningEffort,
+      )
+    }
+
+    let best: { readonly candidate: AttemptCandidate; readonly contextWindow: number } | undefined
+    for (const candidate of candidates) {
+      if (signal.aborted) return undefined
+      const windowSize = await this.resolveContextWindow(candidate.provider, candidate.model, signal)
+      if (windowSize === undefined) continue
+      if (currentWindow !== undefined && windowSize <= currentWindow) continue
+      if (requiredTokens !== undefined && windowSize <= requiredTokens) continue
+      if (best === undefined || windowSize > best.contextWindow) {
+        best = { candidate, contextWindow: windowSize }
+      }
+    }
+    return best?.candidate
+  }
+
+  private async handleAgentPreStep(
+    payload: {
+      readonly agent: Agent
+      readonly messages: UserMessage[]
+      readonly turn: number
+      readonly step: number
+      readonly signal: AbortSignal
+      readonly modelSelection: Readonly<ModelSelection>
+    },
+    next: () => Promise<PreStepDecision>,
+  ): Promise<PreStepDecision> {
+    const settings = snapshotConfig(this.config)
+    if (!settings.enabled || payload.signal.aborted) return next()
+
+    const { agent, signal, modelSelection } = payload
+    const previousHeader = agent.session.requestHeader()
+    const isModelSwitch = previousHeader !== undefined
+      && previousHeader.config.provider.length > 0
+      && previousHeader.config.model.length > 0
+      && (previousHeader.config.provider !== modelSelection.provider
+        || previousHeader.config.model !== modelSelection.model)
+
+    const pruner = this.ctx.get('toolResultPruner' as never) as OptionalToolResultPruner | undefined
+    const compaction = this.ctx.get('compaction' as never) as OptionalCompactionEngine | undefined
+    const meter = this.ctx.get('tokenMeter' as never) as OptionalTokenMeter | undefined
+
+    let targetWindow: number | undefined
+    let proposedHeader: unknown
+    let aggressiveCompactionAttempted = false
+
+    if (isModelSwitch) {
+      targetWindow = await this.resolveContextWindow(modelSelection.provider, modelSelection.model, signal)
+      if (targetWindow !== undefined && typeof meter?.measure === 'function') {
+        const nextConfig = { ...previousHeader.config, provider: modelSelection.provider, model: modelSelection.model }
+        const { adapterDefaults: _ignored, ...restHeader } = previousHeader
+        proposedHeader = { ...restHeader, config: nextConfig }
+        const safeThreshold = Math.max(
+          1,
+          Math.min(
+            Math.floor(targetWindow * DEFAULT_COMPACTION_THRESHOLD_RATIO),
+            targetWindow - DEFAULT_COMPACTION_HEADROOM_TOKENS,
+          ),
+        )
+        let currentTokens = meter.measure(agent.session, proposedHeader).totalTokens
+        if (currentTokens >= safeThreshold) {
+          try {
+            pruner?.pruneSession?.(agent.session)
+            currentTokens = meter.measure(agent.session, proposedHeader).totalTokens
+          } catch (pruneError: unknown) {
+            this.ctx.logger.warn('llm-failover: pre-switch tool pruning failed: %o', pruneError)
+          }
+        }
+        if (currentTokens >= safeThreshold && typeof compaction?.compactIfNeeded === 'function') {
+          aggressiveCompactionAttempted = true
+          this.ctx.logger.warn(
+            'llm-failover: switching to %s/%s (%d estimated tokens >= %d); running aggressive full-surface compaction',
+            modelSelection.provider,
+            modelSelection.model,
+            currentTokens,
+            safeThreshold,
+          )
+          try {
+            await compaction.compactIfNeeded(agent, 'context-overflow', signal)
+          } catch (compactError: unknown) {
+            if (signal.aborted) throw compactError
+            this.ctx.logger.warn('llm-failover: pre-switch aggressive compaction failed: %o', compactError)
+          }
+        }
+      }
+    }
+
+    try {
+      return await next()
+    } catch (error: unknown) {
+      if (signal.aborted) throw error
+      const failure = normalizeThrownFailure(error)
+      if (!isContextWindowExceeded(failure, signal)) throw error
+
+      // If aggressive compaction has not yet run (e.g. tokenMeter unavailable), try once now.
+      if (!aggressiveCompactionAttempted && typeof compaction?.compactIfNeeded === 'function') {
+        try {
+          pruner?.pruneSession?.(agent.session)
+          await compaction.compactIfNeeded(agent, 'context-overflow', signal)
+        } catch (compactError: unknown) {
+          if (signal.aborted) throw compactError
+          this.ctx.logger.warn('llm-failover: fallback aggressive compaction failed: %o', compactError)
+        }
+      }
+
+      if (targetWindow === undefined) {
+        targetWindow = await this.resolveContextWindow(modelSelection.provider, modelSelection.model, signal)
+      }
+      const estimatedTokens = typeof meter?.measure === 'function'
+        ? meter.measure(agent.session, proposedHeader).totalTokens
+        : undefined
+
+      const largerCandidate = await this.findLargerContextFallback(
+        modelSelection,
+        settings,
+        estimatedTokens,
+        targetWindow,
+        signal,
+      )
+      if (largerCandidate === undefined) throw error
+
+      const override: PendingContextOverride = {
+        fromProvider: modelSelection.provider,
+        fromModel: modelSelection.model,
+        failure,
+        candidate: largerCandidate,
+      }
+      this.pendingContextFallback.set(signal, override)
+      if (agent.session.id.length > 0) {
+        this.pendingContextFallbackBySession.set(agent.session.id, {
+          override,
+          expiresAt: this.now() + SESSION_REFUSAL_TTL_MS,
+        })
+      }
+      this.ctx.logger.warn(
+        'llm-failover: %s/%s failed compaction (%s); automatically routing step to larger-context target %s/%s',
+        modelSelection.provider,
+        modelSelection.model,
+        failure.code,
+        largerCandidate.provider,
+        largerCandidate.model,
+      )
+      return { kind: 'enter', messages: payload.messages }
+    }
+  }
+
+  private consumePendingContextFallback(options: GenerateOptions): PendingContextOverride | undefined {
+    const sessionKey = options.sessionId === undefined ? '' : String(options.sessionId)
+    if (options.signal !== undefined) {
+      const bySignal = this.pendingContextFallback.get(options.signal)
+      if (bySignal !== undefined) {
+        this.pendingContextFallback.delete(options.signal)
+        if (sessionKey.length > 0) this.pendingContextFallbackBySession.delete(sessionKey)
+        return bySignal
+      }
+    }
+    if (sessionKey.length > 0) {
+      const bySession = this.pendingContextFallbackBySession.get(sessionKey)
+      if (bySession !== undefined) {
+        this.pendingContextFallbackBySession.delete(sessionKey)
+        if (this.now() <= bySession.expiresAt) {
+          return bySession.override
+        }
+      }
+    }
+    return undefined
+  }
+
+  private async * executeContextOverride(
+    options: GenerateOptions,
+    override: PendingContextOverride,
+  ): AsyncGenerator<StreamChunk> {
+    const { candidate } = override
+    this.stats.recordRequest(false)
+    this.stats.recordModelCallStart(candidate.provider, candidate.model, 'failover', this.now())
+    const rewritten = rewriteRequestOptions(options, candidate)
+    this.internalDispatches.add(rewritten)
+    const stream = this.ctx.llm.stream(rewritten)
+    const iterator = stream[Symbol.asyncIterator]()
+    const switchedRoute = candidate.provider !== options.provider || candidate.model !== options.model
+    let completed = false
+    try {
+      while (true) {
+        const item = await iterator.next()
+        if (item.done) {
+          completed = true
+          break
+        }
+        const chunk = item.value
+        if (chunk.type === 'finish') {
+          completed = true
+          const timestamp = this.now()
+          const switchStatus = extractHttpStatus(override.failure)
+          if (chunk.reason.kind === 'error' || chunk.reason.kind === 'aborted') {
+            if (chunk.reason.kind === 'error') {
+              const errStatus = extractHttpStatus(chunk.reason.failure)
+              this.stats.recordModelCallOutcome(candidate.provider, candidate.model, 'error')
+              this.stats.recordUpstreamError({
+                kind: 'other',
+                ...errStatus === undefined ? {} : { status: errStatus },
+                code: chunk.reason.failure.code,
+                message: chunk.reason.failure.message,
+                provider: candidate.provider,
+                model: candidate.model,
+                now: timestamp,
+              })
+            } else {
+              this.stats.recordModelCallOutcome(candidate.provider, candidate.model, 'aborted')
+            }
+            this.stats.recordFailoverSwitchOutcome(false)
+            this.pool.recordSwitch({
+              timestamp,
+              fromProvider: override.fromProvider,
+              fromModel: override.fromModel,
+              toProvider: candidate.provider,
+              toModel: candidate.model,
+              ...switchStatus === undefined ? {} : { status: switchStatus },
+              code: override.failure.code,
+              message: override.failure.message,
+              succeeded: false,
+              trigger: 'failover',
+            })
+          } else {
+            this.stats.recordModelCallOutcome(candidate.provider, candidate.model, 'success')
+            this.stats.recordFailoverSwitchOutcome(true)
+            this.pool.recordSuccess(candidate.key, timestamp)
+            this.pool.recordSwitch({
+              timestamp,
+              fromProvider: override.fromProvider,
+              fromModel: override.fromModel,
+              toProvider: candidate.provider,
+              toModel: candidate.model,
+              ...switchStatus === undefined ? {} : { status: switchStatus },
+              code: override.failure.code,
+              message: override.failure.message,
+              succeeded: true,
+              trigger: 'failover',
+            })
+          }
+          this.emitStatusUpdated()
+          yield sanitizeSwitchedFinish(chunk, switchedRoute)
+          return
+        }
+        yield chunk
+      }
+    } finally {
+      if (!completed) {
+        this.stats.recordModelCallOutcome(candidate.provider, candidate.model, 'aborted')
+        this.stats.recordFailoverSwitchOutcome(false)
+        const close = iterator.return?.bind(iterator)
+        if (close !== undefined) await close()
+      }
+    }
+  }
+
   private consumePendingMidStreamRefusal(options: GenerateOptions): PendingRefusalOverride | undefined {
     const sessionKey = options.sessionId === undefined ? '' : String(options.sessionId)
     if (options.signal !== undefined) {
@@ -531,9 +883,13 @@ export class LlmFailoverService extends TypertRemoteService {
     if (!settings.enabled || options.signal?.aborted === true) {
       return next()
     }
-    const override = this.consumePendingMidStreamRefusal(options)
-    if (override !== undefined) {
-      return this.executeRefusalOverride(options, override)
+    const refusalOverride = this.consumePendingMidStreamRefusal(options)
+    if (refusalOverride !== undefined) {
+      return this.executeRefusalOverride(options, refusalOverride)
+    }
+    const contextOverride = this.consumePendingContextFallback(options)
+    if (contextOverride !== undefined) {
+      return this.executeContextOverride(options, contextOverride)
     }
     if (options.signal !== undefined) {
       this.lastStreamRouteBySignal.set(options.signal, {
@@ -904,6 +1260,7 @@ export class LlmFailoverService extends TypertRemoteService {
         }
 
         const failed = shouldFailover(failure, settings, options.signal)
+          || (isContextWindowExceeded(failure, options.signal) && hasNext)
         const timestamp = this.now()
         const status = extractHttpStatus(failure)
         this.stats.recordModelCallOutcome(candidate.provider, candidate.model, 'error')

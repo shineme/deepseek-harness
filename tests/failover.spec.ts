@@ -964,5 +964,181 @@ describe('LlmFailoverService', () => {
     expect(retried.some(c => c.type === 'text-delta' && c.text === 'recovered via sessionId')).toBe(true)
     expect(ctx.llmFailover.getStatus().refusalFallbackCount).toBe(1)
   })
+
+  it('runs aggressive context-overflow compaction before compaction-basic on model switch when over 65536 threshold', async () => {
+    const controls = makeConfig({
+      targets: [],
+    })
+    const ctx = new Context()
+    activeContexts.push(ctx)
+    await ctx.plugin(LlmRuntime)
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.plugin(AgentRegistry)
+
+    let currentTokens = 147_218
+    let pruneCalls = 0
+    let overflowCompactCalls = 0
+    ctx.provide('tokenMeter' as never, {
+      measure: () => ({ totalTokens: currentTokens }),
+    } as never)
+    ctx.provide('toolResultPruner' as never, {
+      pruneSession: () => {
+        pruneCalls += 1
+        currentTokens = 110_000
+      },
+    } as never)
+    ctx.provide('compaction' as never, {
+      compactIfNeeded: async (_agent: unknown, trigger: string) => {
+        if (trigger === 'context-overflow') {
+          overflowCompactCalls += 1
+          currentTokens = 12_000
+        }
+        return null
+      },
+    } as never)
+
+    // Register a downstream listener simulating compaction-basic's strict 65536 switch check.
+    ctx.on('agent/pre-step', async ({ messages }, next) => {
+      if (currentTokens >= 65_536) {
+        throw new Error(`context compaction failed: compaction still above threshold (${currentTokens} estimated tokens >= threshold 65536)`)
+      }
+      return next()
+    })
+
+    // Load failover AFTER compaction-basic to prove prepend:true wraps outside it.
+    class TestFailover extends LlmFailoverService {
+      constructor(inner: Context) {
+        super(inner, controls.config, { autoPullOnStart: false })
+      }
+    }
+    await ctx.plugin(TestFailover)
+    await new Promise((resolve) => { setTimeout(resolve, 0) })
+
+    class SizedAdapter extends RoutingAdapter {
+      override async resolveModel(provider: string, model: string) {
+        return {
+          provider,
+          id: model,
+          name: model,
+          context: { contextWindow: 131_072 },
+        }
+      }
+    }
+    ctx.llm.registerAdapter(['small'], new SizedAdapter())
+
+    const signal = new AbortController().signal
+    const decision = await ctx.waterfall('agent/pre-step', {
+      agent: {
+        session: {
+          id: 'sess-switch-compact',
+          requestHeader: () => ({ config: { provider: 'big', model: 'm-200k' } }),
+        },
+      } as never,
+      messages: [],
+      turn: 2,
+      step: 1,
+      signal,
+      modelSelection: { provider: 'small', model: 'm-128k' },
+    }, () => Promise.resolve({ kind: 'enter' as const, messages: [] }))
+
+    expect(decision).toEqual({ kind: 'enter', messages: [] })
+    expect(pruneCalls).toBe(1)
+    expect(overflowCompactCalls).toBe(1)
+    expect(currentTokens).toBe(12_000)
+  })
+
+  it('catches MODEL_SWITCH_COMPACTION_FAILED and automatically routes step to largest-context healthy pool model', async () => {
+    const controls = makeConfig({
+      targets: [
+        { id: 't-small', provider: 'small', model: 'm-128k', enabled: true },
+        { id: 't-big', provider: 'big', model: 'm-1m', enabled: true },
+      ],
+    })
+    const ctx = new Context()
+    activeContexts.push(ctx)
+    await ctx.plugin(LlmRuntime)
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.plugin(AgentRegistry)
+
+    // Remaining tokens stay 147218 even after compaction (e.g. huge fixed prompt/tools).
+    ctx.provide('tokenMeter' as never, {
+      measure: () => ({ totalTokens: 147_218 }),
+    } as never)
+
+    ctx.on('agent/pre-step', async () => {
+      const err = new Error('Cannot switch to small/m-128k: context compaction failed: compaction still above threshold after 2 compaction attempts (147218 estimated tokens >= threshold 65536).')
+      Object.assign(err, { code: 'MODEL_SWITCH_COMPACTION_FAILED' })
+      throw err
+    })
+
+    class TestFailover extends LlmFailoverService {
+      constructor(inner: Context) {
+        super(inner, controls.config, { autoPullOnStart: false })
+      }
+    }
+    await ctx.plugin(TestFailover)
+    await new Promise((resolve) => { setTimeout(resolve, 0) })
+
+    class WindowAdapter extends RoutingAdapter {
+      constructor(private readonly windowSize: number) { super() }
+      override async resolveModel(provider: string, model: string) {
+        return { provider, id: model, name: model, context: { contextWindow: this.windowSize } }
+      }
+    }
+    const small = new WindowAdapter(131_072)
+    const big = new WindowAdapter(1_000_000)
+    big.queue('m-1m', okText('handled by 1M model'))
+    ctx.llm.registerAdapter(['small'], small)
+    ctx.llm.registerAdapter(['big'], big)
+
+    const signal = new AbortController().signal
+    const sessionId = 'sess-auto-larger' as unknown as GenerateOptions['sessionId']
+    const decision = await ctx.waterfall('agent/pre-step', {
+      agent: {
+        session: {
+          id: 'sess-auto-larger',
+          requestHeader: () => ({ config: { provider: 'prev', model: 'prev-m' } }),
+        },
+      } as never,
+      messages: [],
+      turn: 3,
+      step: 1,
+      signal,
+      modelSelection: { provider: 'small', model: 'm-128k' },
+    }, () => Promise.resolve({ kind: 'enter' as const, messages: [] }))
+
+    expect(decision).toEqual({ kind: 'enter', messages: [] })
+
+    const chunks = await collect(ctx.llm.stream({ ...baseRequest('small', 'm-128k'), sessionId, signal }))
+    expect(chunks.some(c => c.type === 'text-delta' && c.text === 'handled by 1M model')).toBe(true)
+    expect(big.calls).toHaveLength(1)
+    expect(small.calls).toHaveLength(0)
+  })
+
+  it('fails over automatically to next pool target on upstream CONTEXT_WINDOW_EXCEEDED', async () => {
+    const controls = makeConfig({
+      targets: [
+        { id: 't1', provider: 'p1', model: 'm-small', enabled: true },
+        { id: 't2', provider: 'p2', model: 'm-large', enabled: true },
+      ],
+    })
+    const { ctx } = await createHarness(controls)
+    const p1 = new RoutingAdapter()
+    const p2 = new RoutingAdapter()
+    p1.queue('m-small', failStatus(400, 'CONTEXT_WINDOW_EXCEEDED', 'maximum context length exceeded'))
+    p2.queue('m-large', okText('recovered on large window'))
+    ctx.llm.registerAdapter(['p1'], p1)
+    ctx.llm.registerAdapter(['p2'], p2)
+
+    const chunks = await collect(ctx.llm.stream(baseRequest('p1', 'm-small')))
+    expect(chunks.some(c => c.type === 'text-delta' && c.text === 'recovered on large window')).toBe(true)
+    expect(p1.calls).toHaveLength(1)
+    expect(p2.calls).toHaveLength(1)
+  })
 })
+
 
